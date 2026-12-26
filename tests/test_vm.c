@@ -249,6 +249,7 @@ static void t_goto(void)
     arc_vm vm3; arc_vm_init(&vm3, s3, &h);
     r = arc_vm_fire(&vm3, 0, 0, 0);
     EXPECT(r.run_default == 1 && r.steps == 1);
+    EXPECT(r.halted == 1 && vm3.halts == 1 && vm3.act_failclosed == 1);
     arc_scr_free(s3); free(z.b);
 }
 
@@ -787,9 +788,36 @@ static void t_loop_end_other_branch(void)
     arc_vm_host h = { .user = &loop, .iter_next = h_iter_next, .run_action = h_loop_body };
     arc_vm vm; arc_vm_init(&vm, s, &h);
     arc_vm_result r = arc_vm_fire(&vm, 0, 42, 7);
-    EXPECT(r.halted == 1 && vm.halts == 1 && loop.body_calls == 0u);
+    EXPECT(r.halted == 1 && vm.halts == 1 && vm.act_failclosed == 1 && loop.body_calls == 0u);
     EXPECT(r.steps == 2 && vm.looped_obj == 0);
     arc_scr_free(s); free(x.b);
+}
+
+static int h_iter_unsupported(void *u, int32_t kind, int32_t triggerer,
+                              int32_t attachee, uint32_t *cursor, int32_t *elem)
+{
+    (void)u; (void)kind; (void)triggerer; (void)attachee; (void)cursor; (void)elem;
+    return -1;
+}
+
+static void t_loop_failclosed(void)
+{
+    for (int unmatched = 0; unmatched < 2; unmatched++) {
+        buf x = {0};
+        uint8_t tag[8] = { SFO_EVERYONE_IN_PARTY };
+        put_prefix(&x, "loopfail", 0, unmatched ? 1 : 2);
+        put_entry(&x, SCT_TRUE, NULL, NULL, unmatched ? SAT_LOOP_BREAK : SAT_LOOP_FOR,
+                  tag, NULL, SAT_DO_NOTHING, NULL, NULL);
+        if (!unmatched)
+            put_entry(&x, SCT_TRUE, NULL, NULL, SAT_LOOP_END, NULL, NULL, SAT_DO_NOTHING, NULL, NULL);
+        arc_scr *s = NULL;
+        EXPECT(arc_scr_parse(x.b, x.n, &s) == ARC_SCR_OK);
+        arc_vm_host h = { .iter_step = h_iter_unsupported };
+        arc_vm vm; arc_vm_init(&vm, s, &h);
+        arc_vm_result r = arc_vm_fire(&vm, 0, 42, 7);
+        EXPECT(r.halted == 1 && r.run_default == 1 && vm.halts == 1 && vm.act_failclosed == 1);
+        arc_scr_free(s); free(x.b);
+    }
 }
 
 int main(void)
@@ -812,6 +840,7 @@ int main(void)
     t_candidate_host_roundtrip();
     t_loop();
     t_loop_end_other_branch();
+    t_loop_failclosed();
     if (fails) { printf("test_vm: %d FAILED\n", fails); return 1; }
     printf("test_vm: OK\n");
     return 0;

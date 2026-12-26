@@ -672,7 +672,7 @@ arc_vm_result arc_vm_fire(arc_vm *vm, int sap, int32_t triggerer, int32_t attach
         const arc_vm_host *host = vm->host;
         if (host && (host->iter_step || host->iter_next)) {
             if (act->type == SAT_LOOP_FOR) {
-                if (loop_sp == 4) { r.halted = 1; break; }
+                if (loop_sp == 4) { vm->act_failclosed++; r.halted = 1; break; }
                 int32_t end_idx = -1;
                 for (int i = 0; i < loop_cache_n; i++) {
                     if (loop_cache[i].pc == pc) {
@@ -687,7 +687,7 @@ arc_vm_result arc_vm_fire(arc_vm *vm, int sap, int32_t triggerer, int32_t attach
                         loop_cache[loop_cache_n++].end_idx = end_idx;
                     }
                 }
-                if (end_idx < 0) { r.halted = 1; break; }
+                if (end_idx < 0) { vm->act_failclosed++; r.halted = 1; break; }
                 int32_t set_kind = act->ops.type[0] != 0
                     ? (int32_t)act->ops.type[0] : act->ops.value[0];
                 uint32_t cur = 0;
@@ -695,7 +695,7 @@ arc_vm_result arc_vm_fire(arc_vm *vm, int sap, int32_t triggerer, int32_t attach
                 int found = host->iter_step
                     ? host->iter_step(host->user, set_kind, triggerer, attachee, &cur, &elem)
                     : host->iter_next(host->user, set_kind, triggerer, attachee, 0u, &elem);
-                if (host->iter_step && found < 0) { r.halted = 1; break; }
+                if (host->iter_step && found < 0) { vm->act_failclosed++; r.halted = 1; break; }
                 if (found) {
                     loops[loop_sp++] = (struct loop_frame){ pc + 1, end_idx, set_kind,
                                                            host->iter_step ? cur : 1u, elem };
@@ -709,9 +709,9 @@ arc_vm_result arc_vm_fire(arc_vm *vm, int sap, int32_t triggerer, int32_t attach
             if (act->type == SAT_LOOP_END || act->type == SAT_LOOP_BREAK) {
                 if (act->type == SAT_LOOP_END &&
                     (loop_sp == 0 || pc != loops[loop_sp - 1].end_idx)) {
-                    r.halted = 1; break;
+                    vm->act_failclosed++; r.halted = 1; break;
                 }
-                if (loop_sp == 0) { r.halted = 1; break; }
+                if (loop_sp == 0) { vm->act_failclosed++; r.halted = 1; break; }
                 struct loop_frame *top = &loops[loop_sp - 1];
                 if (act->type == SAT_LOOP_END) {
                     int32_t elem = 0;
@@ -720,7 +720,7 @@ arc_vm_result arc_vm_fire(arc_vm *vm, int sap, int32_t triggerer, int32_t attach
                                           &top->iter_idx, &elem)
                         : host->iter_next(host->user, top->set_kind, triggerer, attachee,
                                           top->iter_idx, &elem);
-                    if (host->iter_step && found < 0) { r.halted = 1; break; }
+                    if (host->iter_step && found < 0) { vm->act_failclosed++; r.halted = 1; break; }
                     if (found) {
                         if (!host->iter_step) top->iter_idx++;
                         top->cur_elem = elem;
@@ -740,7 +740,7 @@ arc_vm_result arc_vm_fire(arc_vm *vm, int sap, int32_t triggerer, int32_t attach
         int flow = run_action(vm, act, sap, triggerer, attachee, &target);
 
         if (flow == ACT_GOTO) {
-            if (target < 0 || target >= n) { break; }   /* bad target: stop      */
+            if (target < 0 || target >= n) { vm->act_failclosed++; r.halted = 1; break; }
             while (loop_sp > 0 && (target < loops[loop_sp - 1].start_idx ||
                                    target > loops[loop_sp - 1].end_idx)) {
                 loop_sp--;
@@ -751,7 +751,7 @@ arc_vm_result arc_vm_fire(arc_vm *vm, int sap, int32_t triggerer, int32_t attach
         }
         if (flow == ACT_HALT) { r.halted = 1; break; }
         if (flow == ACT_NEXT && loop_sp > 0) {
-            if (pc >= loops[loop_sp - 1].end_idx) { r.halted = 1; break; }
+            if (pc >= loops[loop_sp - 1].end_idx) { vm->act_failclosed++; r.halted = 1; break; }
             pc++; continue;
         }
         r.run_default = (flow == ACT_SKIP) ? 0 : 1;

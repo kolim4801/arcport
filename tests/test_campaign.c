@@ -1350,6 +1350,22 @@ static int mock_change_script(void *user, int32_t obj, int32_t sap, int32_t scri
     return 1;
 }
 
+static int mock_set_lock(void *user, int32_t obj, int32_t locked) {
+    EXPECT_EQ(obj, 100); EXPECT_EQ(locked, 4);
+    (*(int *)user)++;
+    return 1;
+}
+
+static int mock_reject_toggle(void *user, int32_t obj) {
+    (void)user; (void)obj; return 0;
+}
+static int mock_reject_lock(void *user, int32_t obj, int32_t locked) {
+    (void)user; (void)obj; (void)locked; return 0;
+}
+static int mock_reject_script(void *user, int32_t obj, int32_t sap, int32_t script) {
+    (void)user; (void)obj; (void)sap; (void)script; return 0;
+}
+
 static int p01_pair(void *user, int32_t a, int32_t b) {
     int *calls = user;
     EXPECT_EQ(a, 100);
@@ -1429,11 +1445,12 @@ static void test_p01_actions(void) {
 
 static void test_campaign_stat_and_object_hooks(void) {
     const int32_t opcodes[] = { ARC_CAMP_SAT_GET_STAT, ARC_CAMP_SAT_TOGGLE_OPEN_CLOSED,
-                                ARC_CAMP_SAT_CHANGE_SCRIPT };
+                                ARC_CAMP_SAT_CHANGE_SCRIPT, ARC_CAMP_SAT_SET_LOCK_STATE };
     const uint8_t types[][8] = {
         { SFO_TRIGGERER, SVT_NUMBER, SVT_GLOBAL_VAR },
         { SFO_TRIGGERER },
-        { SFO_TRIGGERER, SVT_NUMBER, SVT_NUMBER }
+        { SFO_TRIGGERER, SVT_NUMBER, SVT_NUMBER },
+        { SFO_TRIGGERER, SVT_NUMBER }
     };
     const int32_t values[8] = { 0, 4, 6 };
     arc_campaign camp;
@@ -1444,7 +1461,8 @@ static void test_campaign_stat_and_object_hooks(void) {
     const arc_campaign_party_hooks hooks = {
         .get_stat = mock_get_stat,
         .act_toggle_open = mock_toggle_open,
-        .act_change_script = mock_change_script
+        .act_change_script = mock_change_script,
+        .act_set_lock = mock_set_lock
     };
     for (size_t i = 0; i < sizeof opcodes / sizeof opcodes[0]; i++) {
         test_scr_buf sb = { 0 };
@@ -1458,7 +1476,15 @@ static void test_campaign_stat_and_object_hooks(void) {
         EXPECT_EQ(arc_campaign_fire_script(&camp, scr, 100, 200, SAP_EXAMINE, &res),
                   ARC_CAMPAIGN_OK);
         EXPECT_EQ(res.halted, 1);
+        EXPECT_EQ(camp.act_failclosed, i * 2 + (i == 0 ? 1 : 0));
         EXPECT_EQ(calls, (int)i);
+        if (i > 0) {
+            camp.cfg.party.act_toggle_open = mock_reject_toggle;
+            camp.cfg.party.act_set_lock = mock_reject_lock;
+            camp.cfg.party.act_change_script = mock_reject_script;
+            EXPECT_EQ(arc_campaign_fire_script(&camp, scr, 100, 200, SAP_EXAMINE, &res), ARC_CAMPAIGN_OK);
+            EXPECT_EQ(res.halted, 1);
+        }
         camp.cfg.party = hooks;
         EXPECT_EQ(arc_campaign_fire_script(&camp, scr, 100, 200, SAP_EXAMINE, &res),
                   ARC_CAMPAIGN_OK);
@@ -1467,6 +1493,27 @@ static void test_campaign_stat_and_object_hooks(void) {
         arc_scr_free(scr);
     }
     EXPECT_EQ(camp.vmstate.global_vars[6], 27);
+    EXPECT_EQ(camp.act_failclosed, 7);
+    EXPECT_EQ(camp.vm_halts, 7);
+}
+
+static void test_unsupported_loop(void) {
+    test_scr_buf sb = {0};
+    arc_scr *scr = NULL;
+    arc_campaign camp;
+    arc_campaign_cfg cfg = arc_campaign_cfg_default();
+    arc_vm_result res;
+    const uint8_t tag[8] = { 255 };
+    EXPECT_EQ(arc_campaign_init(&camp, &cfg), ARC_CAMPAIGN_OK);
+    sb_init_header(&sb, "unsupported_loop", 2);
+    sb_add_entry(&sb, SCT_TRUE, NULL, NULL, SAT_LOOP_FOR, tag, NULL, 0, NULL, NULL);
+    sb_add_entry(&sb, SCT_TRUE, NULL, NULL, SAT_LOOP_END, NULL, NULL, 0, NULL, NULL);
+    EXPECT_EQ(arc_scr_parse(sb.buf, sb.len, &scr), ARC_SCR_OK);
+    free(sb.buf);
+    EXPECT_EQ(arc_campaign_fire_script(&camp, scr, 100, 200, SAP_EXAMINE, &res), ARC_CAMPAIGN_OK);
+    EXPECT_EQ(res.halted, 1); EXPECT_EQ(res.run_default, 1);
+    EXPECT_EQ(camp.act_failclosed, 1); EXPECT_EQ(camp.vm_halts, 1);
+    arc_scr_free(scr);
 }
 
 static void test_extra_party_actions(void) {
@@ -1707,6 +1754,7 @@ int main(void) {
     test_follower_loops();
     test_campaign_critter_actions();
     test_campaign_stat_and_object_hooks();
+    test_unsupported_loop();
     test_p01_actions();
     test_extra_party_actions();
     test_campaign_ai_host_integration_arc24();

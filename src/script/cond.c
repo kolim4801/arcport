@@ -178,7 +178,6 @@ int arc_cond_eval(const arc_vm_call *call, const arc_cond_world *w, int *out)
             need = ARC_CWC_OBJECTS;                       /* per-object state */
             if (cond_needs_obj_extra(op)) { need |= ARC_CWC_OBJ_EXTRA; }
             break;
-            break;
         }
         if (need != 0 && (!w || (w->coverage & need) != need)) { return 0; }
     }
