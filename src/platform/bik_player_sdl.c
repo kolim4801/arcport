@@ -30,7 +30,7 @@ struct arc_bik_player {
     int has_frame, video_eof, video_failed, audio_eof;
     int audio_started;
     uint32_t start_ticks;
-    uint64_t frames_decoded, audio_skip_frames;
+    uint64_t frames_decoded, frames_rendered, audio_skip_frames;
     size_t frame_bytes, ring_read, ring_count;
     uint8_t *stage, *cur_frame;
     int16_t *ring;
@@ -334,6 +334,26 @@ int arc_bik_player_done(const arc_bik_player *p)
     return done;
 }
 
+int arc_bik_player_failed(const arc_bik_player *p)
+{
+    if (!p) { return 1; }
+    SDL_LockMutex(p->mu);
+    int failed = p->video_failed != 0;
+    SDL_UnlockMutex(p->mu);
+    return failed;
+}
+
+int arc_bik_player_presented(const arc_bik_player *p)
+{
+    if (!p) { return 1; }
+    SDL_LockMutex(p->mu);
+    int presented = p->video_failed ||
+                    SDL_AtomicGet((SDL_atomic_t *)&p->stop) ||
+                    !p->frames_decoded || p->frames_rendered >= p->frames_decoded;
+    SDL_UnlockMutex(p->mu);
+    return presented;
+}
+
 int arc_bik_player_render_argb(arc_bik_player *p, uint32_t *dst, int w, int h, int stride)
 {
     if (!p || !dst || w <= 0 || h <= 0 || stride < w) { return -1; }
@@ -361,6 +381,7 @@ int arc_bik_player_render_argb(arc_bik_player *p, uint32_t *dst, int w, int h, i
                             ((uint32_t)bgra[1] << 8) | bgra[0];
         }
     }
+    p->frames_rendered = p->frames_decoded;
     SDL_UnlockMutex(p->mu);
     return 0;
 }
@@ -430,5 +451,7 @@ size_t arc_bik_player_audio_src(void *ctx, int16_t *out, size_t frames)
 uint32_t arc_bik_player_elapsed_ms(const arc_bik_player *p) { (void)p; return 0; }
 int arc_bik_player_has_audio(const arc_bik_player *p) { (void)p; return 0; }
 int arc_bik_player_done(const arc_bik_player *p) { (void)p; return 1; }
+int arc_bik_player_failed(const arc_bik_player *p) { (void)p; return 1; }
+int arc_bik_player_presented(const arc_bik_player *p) { (void)p; return 1; }
 void arc_bik_player_close(arc_bik_player *p) { (void)p; }
 #endif

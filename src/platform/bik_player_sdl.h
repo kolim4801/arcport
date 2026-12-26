@@ -17,6 +17,8 @@ size_t arc_bik_player_audio_src(void *ctx, int16_t *out, size_t frames);
 uint32_t arc_bik_player_elapsed_ms(const arc_bik_player *p);
 int arc_bik_player_has_audio(const arc_bik_player *p);
 int arc_bik_player_done(const arc_bik_player *p);
+int arc_bik_player_failed(const arc_bik_player *p);
+int arc_bik_player_presented(const arc_bik_player *p);
 /* Stop external callers (including mixer callbacks) before closing. */
 void arc_bik_player_close(arc_bik_player *p);
 

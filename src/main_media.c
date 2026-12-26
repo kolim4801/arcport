@@ -277,9 +277,9 @@ void arc_main_usage(FILE *o)
         "  --play-mp3 FILE           decode+mix FILE; play on the audio device (add --window for a scene)\n"
         "  --audio-dump FILE.wav     with --play-mp3: render the mix to a WAV offline (headless test)\n"
         "  --audio-rate N            mixer/output rate: 22050 or 44100 (default 44100)\n"
-        "  --play-bik PATH           demux BIK + audio decode (documented subset; defined-silence\n"
-        "                            fallback) + deterministic frame preview (file or VFS with --data).\n"
-        "                            The Bink video bitstream itself is NOT decoded (no public spec)\n"
+        "  --play-bik PATH           clean-room BIK demux + deterministic frame preview fallback;\n"
+        "                            runtime ffmpeg Bink video/audio decoding when SDL2 + ffmpeg\n"
+        "                            are available (file or VFS with --data).\n"
         "  --help                    this help\n",
         o);
 }
@@ -1138,12 +1138,21 @@ size_t arc_main_weather_drops_to_surface(const arc_weather *w, uint64_t time_us,
 int arc_main_bik_splash_compose(arc_bik_player *player, arc_bik *bik,
                                 uint32_t frame, uint32_t *dst, int w, int h)
 {
+    int rc = -1;
     if (player) {
-        int rc = arc_bik_player_render_argb(player, dst, w, h, w);
-        if (rc >= 0) return rc;
+        rc = arc_bik_player_render_argb(player, dst, w, h, w);
+        if (rc == 0) return 0;
     }
-    if (!bik) return -1;
-    return arc_bik_render_frame_argb(bik, frame, dst, w, h, w) == ARC_FMT_OK ? 0 : -1;
+    if (bik && arc_bik_render_frame_argb(bik, frame, dst, w, h, w) == ARC_FMT_OK)
+        return rc > 0 ? rc : 0;
+    if (rc > 0) {
+        if (!dst || w <= 0 || h <= 0) return -1;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                dst[(size_t)y * (size_t)w + (size_t)x] = 0xFF000000u;
+        return rc;
+    }
+    return -1;
 }
 
 void arc_main_bik_compose_frame(void *ctx, arc_surface *s, uint64_t frame)
@@ -1178,7 +1187,8 @@ int arc_main_bik_player_mix_src(void *ctx, int16_t *out, int frames)
 static int arc_main_bik_player_should_stop(void *ctx)
 {
     const arc_bik_play_ctx *bp = (const arc_bik_play_ctx *)ctx;
-    return bp && bp->player && arc_bik_player_done(bp->player);
+    return bp && bp->player && arc_bik_player_done(bp->player) &&
+           arc_bik_player_presented(bp->player);
 }
 
 int arc_main_run_bik_play_sdl(const uint8_t *braw, size_t blen, arc_bik *bik,

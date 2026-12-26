@@ -49,7 +49,10 @@ int main(void)
 
     if (arc_bik_player_open_mem(NULL, 0, 44100) != NULL ||
         arc_bik_player_open_mem(garbage, sizeof garbage, 44100) != NULL ||
-        arc_bik_player_done(NULL) != 1) {
+        arc_bik_player_done(NULL) != 1 ||
+        arc_bik_player_failed(NULL) != 1 ||
+        arc_bik_player_presented(NULL) != 1 ||
+        arc_bik_player_render_argb(NULL, pixels, 32, 32, 32) != -1) {
         return 1;
     }
     arc_bik_player_close(NULL);
@@ -72,14 +75,20 @@ int main(void)
         (void)arc_bik_player_audio_src(player, audio, 16);
         (void)arc_bik_player_elapsed_ms(player);
         (void)arc_bik_player_has_audio(player);
+        int failed = arc_bik_player_failed(player);
         int completed = arc_bik_player_done(player);
-        for (int waited = 0; waited < 2000 && !completed; waited += 10) {
+        for (int waited = 0; waited < 10000 && !completed; waited += 10) {
             SDL_Delay(10);
             completed = arc_bik_player_done(player);
         }
+        int presented_before = arc_bik_player_presented(player);
         int render = arc_bik_player_render_argb(player, pixels, 32, 32, 32);
+        int presented_after = arc_bik_player_presented(player);
+        failed = arc_bik_player_failed(player);
         arc_bik_player_close(player);
-        if (completed != 1 || (render != -1 && render != 0)) { return 1; }
+        /* The valid 1-frame BIKi fixture must decode and render without decoder failure. */
+        if (completed != 1 || failed != 0 || render != 0 ||
+            presented_before != 0 || presented_after != 1) { return 1; }
     } else if (player != NULL) {
         arc_bik_player_close(player);
         return 1;
