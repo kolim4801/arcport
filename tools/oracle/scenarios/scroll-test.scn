@@ -1,0 +1,21 @@
+# scroll-test.scn — fixed map, horizontal edge/arrow scroll (B-030)
+# Measures: scroll speed (map px/s) vs the engine. HighRes defaults ScrollFPS 60,
+# ScrollDist 30 (settings-inventory) => ~1800 px/s nominal.
+#
+# PREREQUISITE (B-055): a prepared deterministic game state — a fixed save loaded
+# on a known outdoor map, camera at a fixed start tile, no RNG ambient anim in
+# frame. Prepare this once in the Lima x86 prefix; the dry-run needs none of it.
+#
+# The oracle's scroll px/s is an OPTICAL measurement (frame-change / landmark
+# tracking), so it is compared with a measurement tolerance (parity.md), not the
+# exact per-tick logic equality that is proven engine-vs-engine (D-025).
+name=scroll-test
+description=Map horizontal scroll ~5 s — scroll px/s
+metric=scroll
+duration_ms=5000
+# Hold the Right arrow to scroll east for 5 s, checkpointing start and end.
+checkpoint scroll_start
+keydown Right
+sleep 5000
+keyup Right
+checkpoint scroll_end

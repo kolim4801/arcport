@@ -1,0 +1,9 @@
+# LeakSanitizer suppressions for known third-party false positives.
+#
+# SDL2 opens and *caches* a D-Bus connection (screensaver inhibit, etc.) for the
+# whole process lifetime and never closes it by design, so libdbus allocations
+# are still reachable at exit and LeakSanitizer flags them. This only appears
+# when a D-Bus bus is reachable in the environment; it is not a leak in our code
+# (reproduces on an unmodified tree). Suppress the libdbus frames only.
+leak:libdbus-1
+leak:_dbus_

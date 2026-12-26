@@ -1,0 +1,11 @@
+# float-gate allowlist (B-120, D-025/D-026)
+# Format: <repo-relative path> <reason...>. One line per FILE — exact match
+# only (never a directory prefix). Every entry must cite its decision.
+# Everything else in src/ must stay integer-only (no float/double types,
+# no float headers, no floating literals). Sim state (coop/map/scene/
+# script/game/input, clock/gametime/timeevent/trace/compositor, fmt readers)
+# must NEVER appear here.
+core/stats.c    D-042 measurement-only --stats accumulation (p50/p99 ms), not sim state
+core/stats.h    D-042 measurement-only --stats fields (double sum_ms/max_ms), not sim state
+core/perf.c     D-042 measurement-only perf harness percentiles/wall-ms, not sim state
+core/perf.h     D-042 measurement-only perf harness fields/limits, not sim state

@@ -1,0 +1,12 @@
+# Perf-budget gate thresholds (R11, B-042) — read by tools/perf-check.
+# Format: field,op,limit   (op one of le / ge / eq; '#' comments; blank lines ok)
+# Field names match the arcport --stats-csv columns. These are the
+# docs/plan/perf-budget.md HARD CAPS. The arm64 VM / cgroup proxy over-reports
+# headroom (D-036): meeting these on the proxy is necessary, not sufficient —
+# the real Khadas VIM1S is the authority (B-048), with a Cortex-A35 throttle
+# factor (SPIKE B-045) applied to the proxy numbers.
+peak_rss_mb,le,384
+# Covers the 60 Hz 16.667 ms interval plus scheduling tolerance.
+frame_ms_p99,le,17.5
+tex_uploads_per_frame,le,1
+cpu_util_cores,le,1

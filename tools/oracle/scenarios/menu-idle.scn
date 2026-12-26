@@ -1,0 +1,17 @@
+# menu-idle.scn — main menu, no input, 10 s (B-030)
+# Measures: frame cadence under the 60 Hz cap (frame-time mean/p95, fps).
+# Needs no save/prefix state — the main menu is deterministic (no RNG anim).
+#
+# File format (parsed by oracle-capture.sh, allow-listed verbs only):
+#   key=value          settings
+#   <verb> <args...>    an action, run in order on the running oracle
+# Settings:
+name=menu-idle
+description=Main menu idle 10 s — frame cadence / 60 Hz cap
+metric=frame
+duration_ms=10000
+# Actions (verbs: sleep MS | key SYM | keydown SYM | keyup SYM |
+#          mousemove X Y | mousedown BTN | mouseup BTN | checkpoint NAME):
+checkpoint menu_early
+sleep 10000
+checkpoint menu_late

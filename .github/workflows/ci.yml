@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# x86_64 tree gate for push and pull requests. aarch64 builds are produced outside CI
+# (tools/vim1s-cross-build.sh, then run on the device), so this workflow has no arm64
+# leg and no release-tag trigger; this is the only workflow in the repository, so no
+# release job consumes aarch64 artifacts.
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  # PR groups are namespaced by repository and PR number.
+  group: ci-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.number || github.ref_name }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  build:
+    name: build (x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: check-clean
+        run: sh tools/check-clean.sh
+      - name: deps (hosted only; the self-hosted runner has them preinstalled)
+        if: runner.environment == 'github-hosted'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends cmake ninja-build clang libsdl2-dev zlib1g-dev
+      - name: build+test
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=Debug -DARCPORT_SANITIZE=ON -DARCPORT_WERROR=ON
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arcport-x86_64
+          path: build/arcport
+          retention-days: 3

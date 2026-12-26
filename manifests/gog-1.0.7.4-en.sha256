@@ -1,0 +1,81 @@
+# Vanilla GOG Arcanum 1.0.7.4 EN — sha256 manifest the installer verifies against
+# (D-009, B-006, B-052 / UL-BASE). Format: "<64-hex-sha256><two spaces><relpath>",
+# with LC_ALL=C deterministic sort order and forward slashes.
+#
+# Measured from a clean GOG 1.0.7.4 English installation (gameId 1207658829).
+# Verifies 66 core game files (DAT archives, executables, core DLLs, Miles sound
+# drivers, modules, movies, and music).
+#
+# Excluded: GOG Galaxy client metadata, uninstaller state, and runtime caches
+# (goggame-1207658829.*, goglog.ini, gog.ico, support.ico, webcache.zip,
+# unins000.*, Launch *.lnk) so arcport-install.sh cleanly verifies both
+# on-disk directories and clean innoextract app/ extraction payloads.
+#
+# Casing note: GOG 1.0.7.4 EN packages arcanum1.dat, arcanum2.dat, arcanum3.dat in
+# lowercase and Arcanum4.dat with capital A (recorded in goggame hashdb).
+9bd80511f8663a41a25a20a701959e394e0065e4ffc68a8dc69fe19c23678d52  Arcanum.exe
+975d43854fca8b7dd74e2b12ef2ff3fe6d3c0f99dc541151d33001469f89710c  Arcanum4.dat
+2244de67b026db0c2a9f78e0151ad9873c09a0f946703824307f60af134571fb  Customer_support.htm
+53744d1408e1bbd83c7f3cf04961a14a843863fe8670b86fcd34dc4a70566e27  DDrawCompat.ini
+07a43c05253a46f8c5a1b1eeecfa4ee037b1412637e9c2be188c669f57dec765  Documents/portrait.txt
+4bd7c0a531e0083ca2208e2e92215a4be670b30fefdac087496e2a31a65c8c76  EULA.doc
+409800adb6909bc47c5ed2bed46cf9a4afcd6d14efea8d2e524573cd62119316  Eula.txt
+daf0e1851e95725c3f0572bc4923df8d33873fcfad6d855a81e9bafe5566c892  Manual.pdf
+9f0191b7f1f74e0b6b89e9267b82dae3c86de564fe7664dc2d08e6ed78f8f676  Mp3dec.asi
+8848f01eef3d345642c4fede033180db4516c6dcccc193deabacea2038642c9c  Mss32.dll
+86857f74fe1bd05834d86df0f60dd4b1912d717d7f83c4690da5dd9dbdf9f04c  Mssv12.asi
+9d776026358d0402e3b2db681e92118774c6d890c0da2ad4d44ddff56fb2f9a1  Mssv24.asi
+9558bfc7e60c41a92cf4df2fd4ad256e2ba48f9530ce5a3ac7ef6165be85c89b  Mssv29.asi
+ce83d93fd4d2f5f699abe090a4283095d395c033b8032800b55b9110b52abb22  RemoveProtos.exe
+976bfdeb2750bc27d2755d12c38d1171885bfcc7a3ee41a463aeb1c1cfa5f9c4  Sierra.inf
+3930018ec64c28a252cab2b34b726d9e199a6bcd0a4983780d8c7d68f31582f9  SierraPt.dll
+a6562c47559e1b8a11b7d06ac73892e99036653758e0a8b0020e2d6ed5744c31  SierraUp.cfg
+97cf9d5e3914ebab40434c3e82f6347ae4b45ea9c2243241dea3b47e31a85938  Version.txt
+6dd9d10ef0932e02fc88f0eb5367b1bc37275db51d60bd68ac9bd7ef2d478576  arcanum1.dat
+4078653c740b2b62473a6d6b60efe4c822390fc1b0958194ac0bffa1d493e24d  arcanum2.dat
+cbadd76bb3df798fa25dcc05871af1ea751c1164fb1426dccc520cd7d9edc499  arcanum3.dat
+a9fec882c1cf59f03c49a43f971c5927cc07254929e4e1ff4ecc6ceea1c39d40  binkw32.dll
+0c1a2e1e9f8e9d30d288163c5b76f54c4c82fa2c1b5afc158b473af33c5fd1b7  data/Players/eh.txt
+3657600ed4dc51fe0c49d1b44a0a9f98dcebf0d24aee76520d9b8c17478cb590  ddraw.dll
+a40c92e9b79f95324db92f57772e9ebd905cce4c33e957a079423bdd87abeaea  mm_won.dll
+d9a3313f71d78115dcac489296bf3d8a5801dd55b20267bd6017b7a898364bce  modules/Arcanum.PATCH0
+8bddf7ae4b8f0606efd64f9137f904cfa4787d80ef85fa04d06a3def9dadc76f  modules/Arcanum.dat
+6b59545ebe7d17cb5a74dc8fba7ff3f2897fc8a58f0c09962d0f5d21374d900c  modules/Arcanum/movies/00069.bik
+0c023c0f1858ea11d117dca21fa4bfbc5ed06401ff938256dd7dd5bd7cdba4fe  modules/Arcanum/movies/01138.bik
+dc5b2468e9a23bf3550d736d6fd55667d4b2e2cee15b348707741ffe6eaafc63  modules/Arcanum/movies/02112.bik
+c42ce97f4e55a634669923b042aa02630d35dbd03b68e8aa51305228d6bb8162  modules/Arcanum/movies/50000.bik
+8dd271fb4aa62976049666909bb71ad5bc3bd1045d76b845c1fe093e95109e6a  modules/Arcanum/movies/51169.bik
+f9ff21c01cd77cbd742af1e933a4fbf91421d79a83af96949952e0d623b57df0  modules/Arcanum/movies/91568.bik
+04cc2365aa365a428d258c3d91b4192740ba9136efedfa43f223a914ad7d1b7b  modules/Arcanum/movies/A0021.bik
+e8e038ff2b2a88295591a081b479d8e063aa3c2c5c5c0b45aa704a78453c358e  modules/Arcanum/movies/G0021.bik
+770f23b916000a129da909cfac34395ef3d5881c3eaa8106622803df42cac848  modules/Arcanum/movies/movies.mes
+8f223bcc58d6745ddbb508119b1fd8fbf845a57031f175762c1000419cfa9f3c  modules/Arcanum/sound/music/Arcanum.mp3
+fc78dc9f47160da4af8ab766b06c639ed93726f33b806650aeaca6c993b58fcb  modules/Arcanum/sound/music/Caladon.mp3
+501741c46b9926eef6d7b41f0672251e248f2ca04ebd75da2152c0a0351a9036  modules/Arcanum/sound/music/Caladon_Catacombs.mp3
+5d2c57114de4454ae6101b802e8ec9f804081b362fcd1225fcc5a8d90a2f67b0  modules/Arcanum/sound/music/Cities.mp3
+3f1dab9321d9ac96c67f3a0cfc37bedaf06c1abe21000a62bab851463ce06c6e  modules/Arcanum/sound/music/Combat 1.mp3
+5af5ec414c918ba8e16240008af30c98a71131a7725a2b1b2a9d3685af6340d5  modules/Arcanum/sound/music/Combat 2.mp3
+0e1a54eb8dccf2c3c3d093296d4f4cee22ab7310ccd2e921a4fe3e1911198e9d  modules/Arcanum/sound/music/Combat 3.mp3
+37d87759bfb5fe3d2726a530fceda4bc13afef2a23373296d7212e2f13e804dc  modules/Arcanum/sound/music/Combat 4.mp3
+66834050a349adc321fc07b74ecaad9c9f58f1321c489e7fc2d174b5b6376443  modules/Arcanum/sound/music/Combat 5.mp3
+fbc2adaeaa668f99e68d6f3593fa22ac01af6fb66e399e3698fe28c30ca9bd92  modules/Arcanum/sound/music/Combat 6.mp3
+79a7fe810078731a1fc8d2f58903f44ad5ddf6236f919b6997ad85c1897905ac  modules/Arcanum/sound/music/CombatMusic.MP3
+b5e97dc65cf54c839785580c5fe358da25a5958227733838792ea95bac8f2598  modules/Arcanum/sound/music/Dungeons.mp3
+79a7fe810078731a1fc8d2f58903f44ad5ddf6236f919b6997ad85c1897905ac  modules/Arcanum/sound/music/DwarvenMusic.mp3
+e749fc32374e9417e872bcc35cd08cc796ab78dc57164d239cd25f0f42fa3104  modules/Arcanum/sound/music/Interlude.MP3
+bd4ed10d5e8ebb1a75fa715d508e40d33d0e681fe200d3b3094c30c4908ee5e6  modules/Arcanum/sound/music/Isle_of_Despair.mp3
+ee39e1251af541d42d311739528ddbc197d2f56c98a783c3593e6e78ba6d5a4a  modules/Arcanum/sound/music/Kerghan.mp3
+2a7d0719cbbaa24e3c13586ccadd5258c27e68106639ff83b1c4622a780058fd  modules/Arcanum/sound/music/Mines.mp3
+7f46515cff945a821910646158a4d3fa852518fabc0198d1f627e676e46cf339  modules/Arcanum/sound/music/Qintara.mp3
+fc6b9aaf89f60aa0476e7fb6a5b657ffc992a362ee75fcd845b96c9496cf50c0  modules/Arcanum/sound/music/Tarant.mp3
+c6f96c9fb5cbff5c9da8debe08e8f5ed3c90c78451910944848f1b010f3985cd  modules/Arcanum/sound/music/Tarant_Sewers.mp3
+6d9e290b0036c512fc7e06c9468bbce50a61f612874a29707b9be98e2c267f4c  modules/Arcanum/sound/music/Towns.mp3
+4578aa831642075fe4028329fb8ae6ccdad3c02cbb95d9b811e5f3f179d92a43  modules/Arcanum/sound/music/Tulla.mp3
+53e3ff47652ccee3c15155243135a2b479e7b561848919ae4d6b4b90c611e493  modules/Arcanum/sound/music/Vendegoth.mp3
+855b4edd2c4fe1ea97913dd3772408cf8f87434cd334f2acd27fc0bce3c3dd36  modules/Arcanum/sound/music/Villages.mp3
+9a73d71e651ae052c31e58716e904b1cb9003aba33b545038a4fa53beada1e49  modules/Arcanum/sound/music/Void.mp3
+e6acd97a3cc36386479c8619e07dc40680e9dfe43c25ea24121b0b8ecc0aa971  modules/Arcanum/sound/music/Wilderness.mp3
+163a9560ad7d684f486167bf91ad6da0fdef8bd7fd1082fc054084611da04345  modules/Vormantown.dat
+85549e37ed35b7b590832bf15c2a2237bb4acb12f76b4cf357aae920a19682c9  msiexec.exe
+b83ea29c5630044c9e20738fb9f89ac0070b475f3346bb8df681f0aa64ed4f58  readme.txt
+c9b48eb6396c514eba3805fb4847df67db3c67ef9f13a79ea21bbf7dd329a09b  tig.dat

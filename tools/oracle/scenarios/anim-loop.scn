@@ -1,0 +1,16 @@
+# anim-loop.scn — observe one known looping animation (B-030)
+# Measures: animation cadence (ms between anim frames / anim fps) vs the engine.
+#
+# PREREQUISITE (B-055): a prepared deterministic game state — a fixed save with a
+# single known looping animation in view (e.g. a fixed flame/water object), the
+# camera still, and no other moving object in frame so the frame-change timeline
+# is the anim's own cadence. Prepare this once in the Lima x86 prefix; the dry-run
+# needs none of it.
+name=anim-loop
+description=Single looping animation ~6 s — anim fps
+metric=anim
+duration_ms=6000
+# Camera still; just watch the loop. Checkpoint one representative anim frame.
+checkpoint anim_start
+sleep 6000
+checkpoint anim_end

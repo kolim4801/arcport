@@ -1,0 +1,69 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 21, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "ci",
+      "displayName": "CI (Ninja, -Werror)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-ci",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "ARCPORT_WERROR": "ON"
+      }
+    },
+    {
+      "name": "ci-asan",
+      "displayName": "CI + ASan/UBSan",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "ARCPORT_WERROR": "ON",
+        "ARCPORT_SANITIZE": "ON"
+      }
+    },
+    {
+      "name": "arm64",
+      "displayName": "Cross aarch64-linux-gnu",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-arm64",
+      "toolchainFile": "${sourceDir}/cmake/toolchain-aarch64-linux-gnu.cmake",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "ARCPORT_WERROR": "ON" }
+    },
+    {
+      "name": "release",
+      "displayName": "Release (-O3 -flto)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-rel",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_FLAGS_RELEASE": "-O3 -DNDEBUG -flto",
+        "ARCPORT_WERROR": "ON"
+      }
+    },
+    {
+      "name": "release-arm64",
+      "displayName": "Release aarch64 (-O3 -mcpu=cortex-a35 -flto)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-arm64-rel",
+      "toolchainFile": "${sourceDir}/cmake/toolchain-aarch64-linux-gnu.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_FLAGS_RELEASE": "-O3 -DNDEBUG -mcpu=cortex-a35 -flto",
+        "ARCPORT_WERROR": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "ci", "configurePreset": "ci" },
+    { "name": "ci-asan", "configurePreset": "ci-asan" },
+    { "name": "arm64", "configurePreset": "arm64" },
+    { "name": "release", "configurePreset": "release" },
+    { "name": "release-arm64", "configurePreset": "release-arm64" }
+  ],
+  "testPresets": [
+    { "name": "ci", "configurePreset": "ci", "output": { "outputOnFailure": true } },
+    { "name": "ci-asan", "configurePreset": "ci-asan", "output": { "outputOnFailure": true } }
+  ]
+}

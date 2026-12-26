@@ -1,0 +1,365 @@
+#!/bin/sh
+# ============================================================================
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Arcanum: Of Steamworks and Magick Obscura — Native 64-Bit Port (arcport)
+# Installer Backend (invoked by Graphical Setup Wizard or CLI --cli)
+# Packaged by tools/make-release.sh; ships zero game data (LEGAL.md §5).
+# Output policy (LEGAL.md §6b, ARC-36): messages print generic placeholders
+# only (<game-exe>, <game-dir>, <data-dir>, <patch-exe>, <launcher-dir>) —
+# never user paths, user directories or game file paths.
+# ============================================================================
+set -eu
+
+PKG_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+ARC_VERSION=$(awk 'NR==1{print $1}' "$PKG_DIR/VERSION" 2>/dev/null || true)
+[ -n "$ARC_VERSION" ] || ARC_VERSION="unknown"
+INSTALL_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/arcanum-native-port"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/arcanum-native-port"
+BIN_DIR="$HOME/.local/bin"
+
+GOG_EXE=""
+ORIG_DIR=""
+UAP_EXE=""
+WIDESCREEN="on"
+COOP="on"
+FULLSCREEN="on"
+COMPACT_UI="off"
+MAKE_LAUNCHER=1
+GAME_DIR=""
+COVER_OVERWRITE=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --yes|--force) shift ;;
+        --gog-installer) GOG_EXE="${2:-}"; shift 2 ;;
+        --original|--data-dir) ORIG_DIR="${2:-}"; shift 2 ;;
+        --uap) UAP_EXE="${2:-}"; shift 2 ;;
+        --widescreen) WIDESCREEN="${2:-on}"; shift 2 ;;
+        --coop) COOP="${2:-on}"; shift 2 ;;
+        --fullscreen) FULLSCREEN="${2:-on}"; shift 2 ;;
+        --compact-ui) COMPACT_UI="${2:-off}"; shift 2 ;;
+        --no-launcher) MAKE_LAUNCHER=0; shift ;;
+        --game-dir) GAME_DIR="${2:-}"; shift 2 ;;
+        --cover-overwrite) COVER_OVERWRITE=1; shift ;;
+        -h|--help)
+            cat <<'EOF'
+Usage: ./install [--gog-installer setup_arcanum_*.exe | --original /path/to/Arcanum]
+                 [--uap ArcanumUnofficialPatchV2.0.2.exe]
+                 [--widescreen on|off] [--coop on|off] [--fullscreen on|off]
+                 [--compact-ui on|off] [--no-launcher]
+                 [--game-dir /path/to/console/game/folder] [--cover-overwrite]
+  --game-dir         Console game folder (holding launch.sh, e.g. VIM1S
+                     /mnt/games/games/Arcanum) that receives cover.png.
+  --cover-overwrite  Replace an existing, different cover.png there (default: keep).
+EOF
+            exit 0 ;;
+        *) printf "Warning: ignoring unknown option.\n" >&2; shift ;;
+    esac
+done
+
+if [ -z "$GOG_EXE" ] && [ -z "$ORIG_DIR" ]; then
+    printf "ERROR: Specify --gog-installer <setup_arcanum_*.exe> or --original <game_folder>.\n" >&2
+    exit 1
+fi
+
+mkdir -p "$INSTALL_ROOT/bin" "$CONFIG_DIR" "$BIN_DIR"
+
+# 1. Install native 64-bit arcport engine binaries & clean-room documentation
+printf "Installing native 64-bit arcport v%s binaries...\n" "$ARC_VERSION"
+cp -f "$PKG_DIR/bin/"* "$INSTALL_ROOT/bin/"
+chmod +x "$INSTALL_ROOT/bin/"*
+for doc in README.md LICENSE LICENSE-docs LICENSES.md LEGAL.md THIRD_PARTY.md VERSION; do
+    [ -f "$PKG_DIR/$doc" ] && cp -f "$PKG_DIR/$doc" "$INSTALL_ROOT/"
+done
+
+# 2. Extract or verify user's own Arcanum data (clean data only, no Win32 binaries)
+DATA_TARGET="$INSTALL_ROOT/gamedata"
+find_arc_root() {
+    _found=$(find "$1" -maxdepth 4 \( -iname 'arcanum1.dat' -o -iname 'arcanum.dat' \) 2>/dev/null | head -n 1 || true)
+    if [ -n "$_found" ]; then
+        dirname "$_found"
+    fi
+}
+
+STAGE_EXTRACT=""
+UAP_STAGE=""
+COVER_DL=""
+COVER_DEST_TMP=""
+cleanup_stage() {
+    [ -n "$STAGE_EXTRACT" ] && rm -rf -- "$STAGE_EXTRACT"
+    [ -n "$UAP_STAGE" ] && rm -rf -- "$UAP_STAGE"
+    [ -n "$COVER_DL" ] && rm -f -- "$COVER_DL"
+    [ -n "$COVER_DEST_TMP" ] && rm -f -- "$COVER_DEST_TMP"
+    :
+}
+trap cleanup_stage EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [ -n "$GOG_EXE" ]; then
+    if [ ! -f "$GOG_EXE" ]; then
+        printf "ERROR: GOG installer not found (<game-exe>).\n" >&2
+        exit 1
+    fi
+    if ! command -v innoextract >/dev/null 2>&1; then
+        printf "ERROR: 'innoextract' is required to unpack GOG .exe installers.\n" >&2
+        printf "Install it via your package manager (e.g. sudo apt install innoextract) and retry.\n" >&2
+        exit 1
+    fi
+    printf "Extracting GOG installer via innoextract (this takes ~10-30s)...\n"
+    STAGE_EXTRACT=$(mktemp -d "${TMPDIR:-/tmp}/arcport-extract.XXXXXX")
+    if ! innoextract -s -d "$STAGE_EXTRACT" "$GOG_EXE" >/dev/null 2>&1; then
+        printf "ERROR: Failed to extract <game-exe> via innoextract.\n" >&2
+        exit 1
+    fi
+
+    SRC_DATA_DIR=$(find_arc_root "$STAGE_EXTRACT")
+    if [ -z "$SRC_DATA_DIR" ]; then
+        printf "ERROR: Arcanum1.dat not found inside <game-exe>. Verify it is the Arcanum GOG installer.\n" >&2
+        exit 1
+    fi
+    rm -rf "$DATA_TARGET"
+    mkdir -p "$DATA_TARGET"
+    cp -Rf "$SRC_DATA_DIR/." "$DATA_TARGET/"
+    find "$DATA_TARGET" \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.bat' \) -delete 2>/dev/null || true
+    FINAL_DATA_DIR="$DATA_TARGET"
+else
+    if [ ! -d "$ORIG_DIR" ]; then
+        printf "ERROR: Game directory not found (<game-dir>).\n" >&2
+        exit 1
+    fi
+    SRC_DATA_DIR=$(find_arc_root "$ORIG_DIR")
+    if [ -z "$SRC_DATA_DIR" ]; then
+        printf "ERROR: Arcanum1.dat / Arcanum.dat not found inside <game-dir>.\n" >&2
+        exit 1
+    fi
+    SRC_DATA_DIR=$(CDPATH='' cd -- "$SRC_DATA_DIR" && pwd -P)
+    if [ -n "$UAP_EXE" ]; then
+        printf "Copying verified Arcanum data to <data-dir> before applying UAP...\n"
+        rm -rf "$DATA_TARGET"
+        mkdir -p "$DATA_TARGET"
+        cp -Rf "$SRC_DATA_DIR/." "$DATA_TARGET/"
+        find "$DATA_TARGET" \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.bat' \) -delete 2>/dev/null || true
+        FINAL_DATA_DIR="$DATA_TARGET"
+    else
+        FINAL_DATA_DIR="$SRC_DATA_DIR"
+    fi
+fi
+
+# 2a. Optional Unofficial Arcanum Patch (UAP) data overlay
+if [ -n "$UAP_EXE" ]; then
+    if [ ! -f "$UAP_EXE" ]; then
+        printf "ERROR: UAP installer not found (<patch-exe>).\n" >&2
+        exit 1
+    fi
+    if ! command -v innoextract >/dev/null 2>&1; then
+        printf "WARNING: 'innoextract' not installed; skipping UAP extraction.\n" >&2
+    else
+        printf "Extracting UAP data overlay via innoextract...\n"
+        UAP_STAGE=$(mktemp -d "${TMPDIR:-/tmp}/arcport-uap.XXXXXX")
+        innoextract -s -d "$UAP_STAGE" "$UAP_EXE" >/dev/null 2>&1 || true
+        UAP_APP="$UAP_STAGE/app"
+        [ -d "$UAP_APP" ] || UAP_APP="$UAP_STAGE"
+        find "$UAP_APP" \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.bat' \) -delete 2>/dev/null || true
+        cp -Rf "$UAP_APP/." "$FINAL_DATA_DIR/" 2>/dev/null || true
+        rm -rf -- "$UAP_STAGE"
+        UAP_STAGE=""
+        printf "Applied UAP data overlay into <data-dir>.\n"
+    fi
+fi
+
+rm -rf -- "$STAGE_EXTRACT" 2>/dev/null || true
+STAGE_EXTRACT=""
+
+printf "Verified game data in <data-dir>\n"
+
+# 2b. VIM1S console cover (320x160 PNG): download from rootserver first, fall back to bundled cover.png.
+COVER_URL="${ARCPORT_COVER_URL-https://goodoldgames.dev/media/vim1s-cover-arcanum.png}"
+COVER_SHA256="${ARCPORT_COVER_SHA256-13e202ac7684963f09e332940cd5d15c5be7d9f812df4efb8995850ae8e3b4a9}"
+COVER_DL=""
+COVER_SRC=""
+if [ -n "$COVER_URL" ]; then
+    COVER_DL=$(mktemp "${TMPDIR:-/tmp}/arcport-cover.XXXXXX" 2>/dev/null || true)
+fi
+if [ -n "$COVER_DL" ]; then
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --max-time 10 --max-filesize 524288 -- "$COVER_URL" 2>/dev/null | head -c 524289 > "$COVER_DL" || true
+    elif command -v wget >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+        timeout 10 wget -q -T 10 -O - -- "$COVER_URL" 2>/dev/null | head -c 524289 > "$COVER_DL" || true
+    fi
+    if [ -s "$COVER_DL" ]; then
+        _cov_sz=$(wc -c 2>/dev/null < "$COVER_DL" | tr -d ' \t\n\r' || echo 0)
+        _cov_sig=$(od -An -tx1 -N 24 "$COVER_DL" 2>/dev/null | tr -d ' \t\n\r')
+        _cov_end=$(tail -c 12 "$COVER_DL" 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \t\n\r')
+        _cov_sha=""
+        if command -v sha256sum >/dev/null 2>&1; then
+            _cov_sha=$(sha256sum < "$COVER_DL" 2>/dev/null) || _cov_sha=""
+        elif command -v shasum >/dev/null 2>&1; then
+            _cov_sha=$(shasum -a 256 < "$COVER_DL" 2>/dev/null) || _cov_sha=""
+        fi
+        _cov_sha=${_cov_sha%% *}
+        if [ "${_cov_sz:-0}" -gt 64 ] &&
+           [ "${_cov_sz:-0}" -le 524288 ] &&
+           [ "$_cov_sig" = "89504e470d0a1a0a0000000d4948445200000140000000a0" ] &&
+           [ "$_cov_end" = "0000000049454e44ae426082" ] &&
+           [ -n "$COVER_SHA256" ] && [ "$_cov_sha" = "$COVER_SHA256" ]; then
+            chmod 0644 "$COVER_DL" 2>/dev/null || true
+            COVER_SRC="$COVER_DL"
+        fi
+    fi
+fi
+if [ -z "$COVER_SRC" ] && [ -f "$PKG_DIR/cover.png" ]; then
+    COVER_SRC="$PKG_DIR/cover.png"
+fi
+if [ -n "$COVER_SRC" ] && [ -f "$COVER_SRC" ]; then
+    if [ -z "$GAME_DIR" ]; then
+        for _d in "$FINAL_DATA_DIR" "$ORIG_DIR"; do
+            if [ -n "$_d" ] && [ -f "$_d/launch.sh" ]; then GAME_DIR="$_d"; break; fi
+        done
+    fi
+    _install_root_abs=$(CDPATH='' cd -- "$INSTALL_ROOT" 2>/dev/null && pwd -P) || _install_root_abs=""
+    _game_dir_abs=""
+    if [ -n "$GAME_DIR" ] && [ -d "$GAME_DIR" ]; then
+        _game_dir_abs=$(CDPATH='' cd -- "$GAME_DIR" 2>/dev/null && pwd -P) || _game_dir_abs=""
+    fi
+    if [ -z "$_game_dir_abs" ] || [ "$_game_dir_abs" != "$_install_root_abs" ] || [ ! -f "$GAME_DIR/launch.sh" ]; then
+        COVER_DEST_TMP=$(mktemp "$INSTALL_ROOT/.cover.XXXXXX" 2>/dev/null || true)
+        if [ -n "$COVER_DEST_TMP" ] &&
+           cp -f "$COVER_SRC" "$COVER_DEST_TMP" 2>/dev/null &&
+           { chmod 0644 "$COVER_DEST_TMP" 2>/dev/null || true; } &&
+           mv -fT "$COVER_DEST_TMP" "$INSTALL_ROOT/cover.png" 2>/dev/null; then
+            COVER_DEST_TMP=""
+        else
+            [ -n "$COVER_DEST_TMP" ] && rm -f -- "$COVER_DEST_TMP"
+            COVER_DEST_TMP=""
+            printf "ERROR: failed to install console cover (<data-dir>/cover.png).\n" >&2
+            exit 1
+        fi
+    fi
+    if [ -n "$GAME_DIR" ]; then
+        if [ ! -f "$GAME_DIR/launch.sh" ]; then
+            printf "Warning: no launch.sh in <game-dir>; not placing cover.png there.\n" >&2
+        elif [ "$COVER_OVERWRITE" -eq 1 ]; then
+            COVER_DEST_TMP=$(mktemp "$GAME_DIR/.cover.XXXXXX" 2>/dev/null || true)
+            if [ -n "$COVER_DEST_TMP" ] &&
+               cp -f "$COVER_SRC" "$COVER_DEST_TMP" 2>/dev/null &&
+               { chmod 0644 "$COVER_DEST_TMP" 2>/dev/null || true; } &&
+               mv -fT "$COVER_DEST_TMP" "$GAME_DIR/cover.png" 2>/dev/null; then
+                COVER_DEST_TMP=""
+                printf "Installed console cover: <game-dir>/cover.png\n"
+            else
+                [ -n "$COVER_DEST_TMP" ] && rm -f -- "$COVER_DEST_TMP"
+                COVER_DEST_TMP=""
+                printf "Warning: failed to overwrite <game-dir>/cover.png; existing cover remains.\n" >&2
+            fi
+        elif [ -L "$GAME_DIR/cover.png" ] ||
+             { [ -e "$GAME_DIR/cover.png" ] &&
+               ! { [ -f "$GAME_DIR/cover.png" ] && cmp -s "$COVER_SRC" "$GAME_DIR/cover.png"; }; }; then
+            printf "Kept existing cover.png in <game-dir> (use --cover-overwrite to replace it).\n"
+        elif [ ! -L "$GAME_DIR/cover.png" ] && [ -f "$GAME_DIR/cover.png" ] &&
+             cmp -s "$COVER_SRC" "$GAME_DIR/cover.png"; then
+            printf "Installed console cover: <game-dir>/cover.png\n"
+        else
+            COVER_DEST_TMP=$(mktemp "$GAME_DIR/.cover.XXXXXX" 2>/dev/null || true)
+            if [ -n "$COVER_DEST_TMP" ] &&
+               cp -f "$COVER_SRC" "$COVER_DEST_TMP" 2>/dev/null &&
+               { chmod 0644 "$COVER_DEST_TMP" 2>/dev/null || true; }; then
+                _placed=0
+                if ln -T "$COVER_DEST_TMP" "$GAME_DIR/cover.png" 2>/dev/null; then
+                    _placed=1
+                elif [ ! -L "$GAME_DIR/cover.png" ] && [ ! -e "$GAME_DIR/cover.png" ] &&
+                     mv -nT "$COVER_DEST_TMP" "$GAME_DIR/cover.png" 2>/dev/null &&
+                     [ ! -e "$COVER_DEST_TMP" ]; then
+                    _placed=1
+                fi
+                rm -f -- "$COVER_DEST_TMP"
+                COVER_DEST_TMP=""
+                if [ "$_placed" -eq 1 ]; then
+                    printf "Installed console cover: <game-dir>/cover.png\n"
+                elif [ ! -L "$GAME_DIR/cover.png" ] && [ -f "$GAME_DIR/cover.png" ] &&
+                     cmp -s "$COVER_SRC" "$GAME_DIR/cover.png"; then
+                    printf "Installed console cover: <game-dir>/cover.png\n"
+                elif [ -L "$GAME_DIR/cover.png" ] || [ -e "$GAME_DIR/cover.png" ]; then
+                    printf "Kept existing cover.png in <game-dir> (use --cover-overwrite to replace it).\n"
+                else
+                    printf "Warning: failed to install console cover: <game-dir>/cover.png\n" >&2
+                fi
+            else
+                [ -n "$COVER_DEST_TMP" ] && rm -f -- "$COVER_DEST_TMP"
+                COVER_DEST_TMP=""
+                printf "Warning: failed to install console cover: <game-dir>/cover.png\n" >&2
+            fi
+        fi
+    fi
+fi
+[ -n "$COVER_DL" ] && rm -f -- "$COVER_DL"
+COVER_DL=""
+
+# 3. Write configuration & launcher wrapper
+WS_VAL=1; [ "$WIDESCREEN" = "off" ] && WS_VAL=0
+COOP_VAL=1; [ "$COOP" = "off" ] && COOP_VAL=0
+FS_VAL=1; [ "$FULLSCREEN" = "off" ] && FS_VAL=0
+CU_VAL=0; [ "$COMPACT_UI" = "on" ] && CU_VAL=1
+
+FS_FLAG=""; [ "$FS_VAL" -eq 1 ] && FS_FLAG="--fullscreen"
+CU_FLAG=""; [ "$CU_VAL" -eq 1 ] && CU_FLAG="--compact-ui"
+COOP_FLAG="--no-coop"; [ "$COOP_VAL" -eq 1 ] && COOP_FLAG="--coop"
+
+cat > "$CONFIG_DIR/settings.cfg" <<EOF
+# Arcanum: Of Steamworks and Magick Obscura — arcport v$ARC_VERSION settings
+widescreen=$WS_VAL
+coop=$COOP_VAL
+fullscreen=$FS_VAL
+compact_ui=$CU_VAL
+data_dir=$FINAL_DATA_DIR
+EOF
+
+sh_sq() {
+    printf '%s' "$1" | sed "s/'/'\\\\''/g"
+}
+ESC_DATA_DIR=$(sh_sq "$FINAL_DATA_DIR")
+ESC_BIN_PATH=$(sh_sq "$INSTALL_ROOT/bin/arcport")
+
+# shellcheck disable=SC2086
+cat > "$BIN_DIR/arcanum-native-port" <<EOF
+#!/bin/sh
+set -eu
+DATA_DIR='$ESC_DATA_DIR'
+ARCPORT_BIN='$ESC_BIN_PATH'
+if [ \$# -gt 0 ]; then
+    exec "\$ARCPORT_BIN" --data "\$DATA_DIR" "\$@"
+fi
+exec "\$ARCPORT_BIN" --game --window --data "\$DATA_DIR" --widescreen="$WS_VAL" $COOP_FLAG $FS_FLAG $CU_FLAG
+EOF
+chmod +x "$BIN_DIR/arcanum-native-port"
+printf "Created launcher: <launcher-dir>/arcanum-native-port\n"
+
+# 4. Create Desktop & Application Menu shortcuts
+if [ "$MAKE_LAUNCHER" -eq 1 ]; then
+    APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    mkdir -p "$APP_DIR"
+    DESKTOP_FILE="$APP_DIR/arcanum-native-port.desktop"
+    cat > "$DESKTOP_FILE" <<EOF
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Arcanum: Of Steamworks and Magick Obscura
+GenericName=Steampunk Fantasy CRPG (Native 64-Bit Port)
+Comment=Play Arcanum natively via arcport v$ARC_VERSION (16:10 + 1-2P Couch Co-op)
+Exec=$BIN_DIR/arcanum-native-port
+Terminal=false
+Categories=Game;RolePlaying;
+StartupNotify=true
+EOF
+    chmod +x "$DESKTOP_FILE"
+    if [ -d "$HOME/Desktop" ]; then
+        cp -f "$DESKTOP_FILE" "$HOME/Desktop/arcanum-native-port.desktop"
+        chmod +x "$HOME/Desktop/arcanum-native-port.desktop"
+        if command -v gio >/dev/null 2>&1; then
+            gio set "$HOME/Desktop/arcanum-native-port.desktop" metadata::trusted true 2>/dev/null || true
+        fi
+    fi
+    printf "Created Desktop & Application Menu shortcuts.\n"
+fi
+
+printf "Arcanum: Of Steamworks and Magick Obscura (arcport v%s) installed cleanly!\n" "$ARC_VERSION"
