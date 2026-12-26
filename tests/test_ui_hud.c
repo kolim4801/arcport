@@ -1351,14 +1351,19 @@ static void test_hud_sbs_parity(void)
         sk.follower_frame = s1;
         m.show_follower_hud = 1;
         m.p2_max_hp = 80;
-        m.p2_hp = 80;
-        memset(px_a, 0, sizeof px_a);
-        EXPECT(arc_ui_hud_render(&hud, &sa, &m) == ARC_UI_OK);
-
-        m.p2_hp = 0;
-        memset(px_b, 0, sizeof px_b);
-        EXPECT(arc_ui_hud_render(&hud, &sb, &m) == ARC_UI_OK);
-        EXPECT(memcmp(px_a, px_b, sizeof px_a) != 0);
+        const char *labels[] = { "Virgil", "Virgil[P2]", "Virgil[RGP]", "Virgil[UNR]", "Virgil[KO]" };
+        const uint32_t colors[] = { 0xFFE8DCC0u, 0xFF70FF88u, 0xFFFFD040u, 0xFFFF5050u, 0xFFFF7070u };
+        for (int i = 0; i < 5; i++) {
+            m.p2_leash_state = i < 4 ? i : 3;
+            m.p2_hp = i < 4 ? 80 : 0;
+            memset(px_a, 0, sizeof px_a);
+            memset(px_b, 0, sizeof px_b);
+            EXPECT(arc_ui_hud_render(&hud, &sa, &m) == ARC_UI_OK);
+            EXPECT(arc_ui_hud_draw_text_centered(&hud, &sb, labels[i], 28, 58, colors[i]) == ARC_UI_OK);
+            for (int y = 55; y < 62; y++)
+                EXPECT(memcmp(&px_a[y * 960], &px_b[y * 960], 64 * sizeof px_a[0]) == 0);
+        }
+        m.p2_leash_state = 0;
         m.p2_hp = 80;
         m.show_follower_hud = 0;
         sk.follower_frame = (arc_ui_art_slice){ NULL, 0, 0 };

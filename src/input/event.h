@@ -119,6 +119,8 @@ typedef enum {
     ARC_KEY_T,
     ARC_KEY_9,
     ARC_KEY_0,
+    ARC_KEY_RCTRL,
+    ARC_KEY_RSHIFT,
     ARC_KEY_COUNT
 } arc_key;
 

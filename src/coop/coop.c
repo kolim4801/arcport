@@ -38,6 +38,24 @@ static int walkable(const arc_coop_world *w, int x, int y)
     return w->walkable ? (w->walkable(w->ctx, x, y) != 0) : 1;
 }
 
+static int snap_to_walkable(const arc_coop_world *w, int *x, int *y)
+{
+    for (int r = 1; r <= 3; r++) {
+        for (int dy = -r; dy <= r; dy++) {
+            for (int dx = -r; dx <= r; dx++) {
+                if (cheb(dx, dy) != r) continue;
+                int64_t nx = (int64_t)*x + dx, ny = (int64_t)*y + dy;
+                if (nx < 0 || nx >= w->map_w || ny < 0 || ny >= w->map_h) continue;
+                if (!walkable(w, (int)nx, (int)ny)) continue;
+                *x = (int)nx;
+                *y = (int)ny;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 /* Is the single step (dx,dy) in {-1,0,1}^2 from (x,y) a valid tile move? The
  * destination must be walkable, and a diagonal step requires BOTH intervening
  * cardinal tiles walkable so a blocked corner is never cut / no move passes
@@ -213,6 +231,11 @@ void arc_coop_init(arc_coop_state *s, const arc_coop_cfg *cfg, int p1x, int p1y)
 void arc_coop_join(arc_coop_state *s, int slot, int p2x, int p2y,
                    const arc_coop_world *w)
 {
+    if (arc_coop_map_valid(w) && !walkable(w, p2x, p2y)
+        && !snap_to_walkable(w, &p2x, &p2y) && walkable(w, s->p1x, s->p1y)) {
+        p2x = s->p1x;
+        p2y = s->p1y;
+    }
     s->slot = slot;
     s->p2x = p2x; s->p2y = p2y;
     s->unreachable = 0;
@@ -262,9 +285,25 @@ void arc_coop_regroup(arc_coop_state *s, const arc_coop_world *w)
         s->p2x = fx; s->p2y = fy;
         steps++;
     }
+    if (s->p2 == ARC_COOP_CONTROLLED && s->unreachable) {
+        int unstick = 0;
+        while (steps < ARC_COOP_REGROUP_MAX_STEPS && unstick < 32
+               && cheb(s->p1x - s->p2x, s->p1y - s->p2y) > 2) {
+            int fx, fy;
+            if (!arc_coop_plan_step(w, s->p2x, s->p2y, s->p1x, s->p1y, &fx, &fy))
+                break;
+            s->p2x = fx; s->p2y = fy;
+            steps++;
+            unstick++;
+        }
+        if (cheb(s->p1x - s->p2x, s->p1y - s->p2y) <= 2)
+            s->unreachable = 0;
+    }
     if (visible_from(s, w, s->p1x, s->p1y, s->p2x, s->p2y)) {
+        if (s->p2 == ARC_COOP_REGROUP) s->unreachable = 0;
         s->p2 = ARC_COOP_CONTROLLED;
-        s->unreachable = 0;
+    } else {
+        s->p2 = ARC_COOP_REGROUP;
     }
     update_camera(s, w);
 }

@@ -430,6 +430,8 @@ typedef struct {
     uint32_t          p1_step_ms, p1_step_dur_ms, p2_step_ms, p2_step_dur_ms;
     int8_t            p1_buf_dx, p1_buf_dy;
     uint32_t          p1_buf_ttl_ms;
+    int8_t            p2_buf_dx, p2_buf_dy;
+    uint32_t          p2_buf_ttl_ms;
     uint32_t          p1_fidget_cd_ms, p2_fidget_cd_ms;
     uint32_t          p1_ai_accum_ms;
     uint8_t           p1_gait, p2_gait;
@@ -453,6 +455,7 @@ typedef struct {
     int               sec_scr_busy;                 /* ARC-13 reentrancy guard (teleport inside scripts) */
     arc_cache_entry  *sec_scr_hold[65];         /* pinned .scr cache: 1 sector + 64 tile scripts (campaign table cap) */
     int               last_p2_tx, last_p2_ty;
+    uint8_t           last_p2_valid;
     int               step_d1x, step_d1y;
     int               step_d2x, step_d2y;
     int               mouse_x, mouse_y;
@@ -502,7 +505,10 @@ typedef struct {
     uint32_t         world_clock_accum_ms;
     uint32_t         fatigue_regen_accum_ms;
     uint32_t         hp_regen_accum_ms;
+    uint32_t         p2_hp_regen_accum_ms;
     uint32_t         virgil_heal_cd_ms;
+    uint8_t          p2_always_run;
+    uint8_t          p2_human_active;
     uint8_t          pc_poison_ticks;
     uint32_t         pc_poison_accum_ms;
     uint8_t          pc_unconscious;
@@ -652,7 +658,8 @@ static void game_sync_scene_roofs_and_lighting(arc_game_session *gs,
         int radius = 12 + (hm ? hm->pc_stats[6] / 2 : 0);
         radius = radius < 10 ? 10 : (radius > 20 ? 20 : radius);
         arc_fow_update(&gs->fow, tx, ty, sc->coop.p2x, sc->coop.p2y,
-                       hm && hm->coop_active, radius, sc->prov.walkable, sc->prov.ctx);
+                       hm && (hm->coop_active || gs->virgil_joined) && hm->p2_hp > 0,
+                       radius, sc->prov.walkable, sc->prov.ctx);
         arc_scene_set_fow(sc, &gs->fow, 1);
     }
     arc_scene_set_roofs(&rms_vfs->rms.scene, 1);
@@ -1217,6 +1224,7 @@ static void game_dsl_join_party(void *user, int32_t slot)
         arc_coop_join(&gs->rms_ref->rms.scene.coop, 0, vtx, vty, &w);
         gs->last_p2_tx = vtx;
         gs->last_p2_ty = vty;
+        gs->last_p2_valid = 1u;
     }
 }
 
@@ -1376,11 +1384,20 @@ static void game_dsl_start_combat(void *user)
     }
 }
 
+#if ARCPORT_HAVE_SDL
+static void game_clear_p2_path(struct real_map_window_state *st);
+#endif
+
 static void game_dsl_wait_party(void *user)
 {
     arc_game_session *gs = (arc_game_session *)user;
-    if (!gs || !gs->rms_ref) return;
-    arc_coop_wait_here(&gs->rms_ref->rms.scene.coop);
+    if (!gs) return;
+    if (gs->rms_ref) arc_coop_wait_here(&gs->rms_ref->rms.scene.coop);
+#if ARCPORT_HAVE_SDL
+    if (gs->st_ref) game_clear_p2_path(gs->st_ref);
+#endif
+    gs->p2_manual_ticks = 0u;
+    gs->p2_human_active = 0u;
 }
 
 static void game_dsl_leave_party(void *user)
@@ -3595,7 +3612,10 @@ static void game_apply_selected_character(arc_game_session *gs,
     hm->opt_difficulty = gs->opt_difficulty;
     hm->opt_music_vol = gs->sfx.mix ? (int)gs->sfx.level[ARC_SFX_CAT_MUSIC] : 5;
     hm->opt_sfx_vol   = gs->sfx.mix ? (int)gs->sfx.level[ARC_SFX_CAT_SFX] : 5;
+    gs->p2_hp_regen_accum_ms = 0u;
     gs->virgil_heal_cd_ms = 0u;
+    gs->p2_always_run = 0u;
+    gs->p2_human_active = 0u;
     gs->pc_poison_ticks = 0u;
     gs->pc_poison_accum_ms = 0u;
     hm->pc_poisoned = 0;
@@ -4824,6 +4844,7 @@ static int game_vm_act_teleport(void *u, int32_t obj, int32_t x, int32_t y)
          * (gate P2), saturating instead of underflowing at INT32_MIN       */
         gs->last_p2_tx = (x > INT32_MIN) ? x - 1 : x;
         gs->last_p2_ty = (y > INT32_MIN) ? y - 1 : y;
+        gs->last_p2_valid = 1u;
         game_sec_scripts_dispatch(gs);
         snprintf(gs->status_buf, sizeof gs->status_buf, "Teleported to (%d, %d).", (int)x, (int)y);
         if (gs->hm_ref) gs->hm_ref->status_line = gs->status_buf;
@@ -4835,6 +4856,7 @@ static int game_vm_act_teleport(void *u, int32_t obj, int32_t x, int32_t y)
 #endif
         gs->last_p2_tx = x;
         gs->last_p2_ty = y;
+        gs->last_p2_valid = 1u;
         return 1;
     }
     if (ARC_OBJACT_HANDLE(obj)) {
@@ -7025,6 +7047,7 @@ static void game_session_init(arc_game_session *gs, arc_vfs *v,
         gs->last_p1_ty = rms_vfs->rms.center_ty;
         gs->last_p2_tx = vtx;
         gs->last_p2_ty = vty;
+        gs->last_p2_valid = 1u;
     }
 
     /* ARC-13/ARC-38: reset sector script tracking; initial dispatch runs once
@@ -7832,6 +7855,7 @@ typedef struct real_map_window_state {
     int                    center_tx;
     int                    center_ty;
     int                    coop;
+    int                    coop_disabled;
     int                    live;
     arc_realmap_ctl        ctl;
     arc_mkb                mkb_p1;
@@ -7896,6 +7920,15 @@ typedef struct real_map_window_state {
     int                    advance_done_valid;
     uint64_t               advance_done_frame;
 } real_map_window_state;
+
+static void game_clear_p2_path(real_map_window_state *st)
+{
+    st->ctl.p2_has_target = 0;
+    st->ctl.p2_has_path = 0;
+    st->game.p2_buf_dx = 0;
+    st->game.p2_buf_dy = 0;
+    st->game.p2_buf_ttl_ms = 0u;
+}
 
 static int game_any_hud_modal_open(const arc_ui_hud_model *hm);
 
@@ -8271,6 +8304,9 @@ static void sav_rd_str(arc_sav_rd *r, char *dst, size_t dst_cap, size_t fixed_le
     }
 }
 
+static void game_trigger_player_oneshot(real_map_window_state *st, uint32_t player,
+                                        uint8_t anim, uint8_t hold);
+
 #include "main_save.inc"
 
 static void game_activate_menu_item(real_map_window_state *st)
@@ -8429,6 +8465,9 @@ static void game_spawn_projectile(real_map_window_state *st,
                                   uint8_t kind);
 static void game_spawn_float_text(real_map_window_state *st, int32_t tx, int32_t ty,
                                   const char *txt, uint32_t argb);
+static int game_p2_pad_connected(const real_map_window_state *st);
+static int game_p2_is_human(const real_map_window_state *st);
+static void game_end_tb_turn(real_map_window_state *st);
 
 static void game_use_inventory_item(real_map_window_state *st, int idx)
 {
@@ -9076,6 +9115,97 @@ static void game_take_loot_item(real_map_window_state *st, int take_all)
     hm->status_line = gs->status_buf;
 }
 
+static int game_revive_p2(real_map_window_state *st, int pct)
+{
+    if (!st || !(st->coop || st->game.virgil_joined) || st->hud_model.p2_hp > 0) return 0;
+    arc_game_session *gs = &st->game;
+    arc_ui_hud_model *hm = &st->hud_model;
+    int rev_hp = (hm->p2_max_hp * pct) / 100;
+    if (rev_hp < 10) rev_hp = 10;
+    if (rev_hp > hm->p2_max_hp && hm->p2_max_hp > 0) rev_hp = hm->p2_max_hp;
+    hm->p2_hp = rev_hp;
+    arc_combat *cb = game_cb(gs);
+    arc_combat_actor *p2 = cb ? arc_combat_get_actor(cb, GAME_CB_P2_ID) : NULL;
+    if (p2) {
+        p2->dead = 0;
+        p2->hp = rev_hp;
+    }
+    arc_real_map_scene *rms = &st->rms_vfs.rms;
+    if ((st->coop || gs->virgil_joined) && rms->scene.coop.p2 == ARC_COOP_SPECTATE) {
+        arc_coop_world cw = arc_scene_coop_world(&rms->scene);
+        arc_coop_join(&rms->scene.coop, 0, rms->scene.coop.p2x, rms->scene.coop.p2y, &cw);
+    }
+    gs->p2_oneshot_anim = 0u;
+    gs->p2_oneshot_hold = 0u;
+    gs->p2_anim_ms = 0u;
+    rms->p2_anim = ARC_ANIM_IDLE;
+    rms->p2_frame = 0u;
+    char msg[24];
+    snprintf(msg, sizeof msg, "+%d HP", rev_hp);
+    game_spawn_vfx(st, rms->scene.coop.p2x, rms->scene.coop.p2y, 9u, 1u);
+    game_spawn_float_text(st, rms->scene.coop.p2x, rms->scene.coop.p2y, msg, 0xFF70FF88u);
+    return 1;
+}
+
+static int game_p2_cast_heal(real_map_window_state *st, int force_pc)
+{
+    if (!st || !st->game_mode || !(st->coop || st->game.virgil_joined) ||
+        st->hud_model.p2_hp <= 0 || st->rms_vfs.rms.scene.coop.paused) return 0;
+    arc_game_session *gs = &st->game;
+    arc_ui_hud_model *hm = &st->hud_model;
+    arc_combat *cb = game_cb(gs);
+    arc_combat_actor *p2_act = NULL;
+    if (cb && arc_combat_get_mode(cb) == ARC_COMBAT_MODE_TB) {
+        if (arc_combat_current_actor(cb) != GAME_CB_P2_ID) {
+            hm->status_line = "Not Player 2's turn yet.";
+            return 0;
+        }
+        p2_act = arc_combat_get_actor(cb, GAME_CB_P2_ID);
+        if (!p2_act || p2_act->ap < 4) {
+            hm->status_line = "Not enough AP for Virgil's Minor Healing (needs 4 AP).";
+            return 0;
+        }
+    }
+    if (gs->virgil_heal_cd_ms != 0u) {
+        hm->status_line = "Virgil's Minor Healing is on cooldown.";
+        return 0;
+    }
+    int p1x = game_p1x(st), p1y = game_p1y(st);
+    int p2x = st->rms_vfs.rms.scene.coop.p2x, p2y = st->rms_vfs.rms.scene.coop.p2y;
+    int poisoned = gs->pc_poison_ticks > 0u;
+    int heal_pc = hm->hp > 0 && (hm->hp < hm->max_hp || poisoned) &&
+                  game_tile_chebyshev(p1x, p1y, p2x, p2y) <= 6 &&
+                  (force_pc || (int64_t)hm->hp * hm->p2_max_hp < (int64_t)hm->p2_hp * hm->max_hp || poisoned);
+    if (!heal_pc && hm->p2_hp >= hm->p2_max_hp) {
+        hm->status_line = "Nobody needs Virgil's Minor Healing.";
+        return 0;
+    }
+    int heal = 12 + (hm->pc_level > 1 ? (hm->pc_level - 1) * 2 : 0);
+    int *hp = heal_pc ? &hm->hp : &hm->p2_hp;
+    int max_hp = heal_pc ? hm->max_hp : hm->p2_max_hp;
+    int before_hp = *hp;
+    if (p2_act) p2_act->ap -= 4;
+    *hp += heal;
+    if (*hp > max_hp) *hp = max_hp;
+    arc_combat_actor *actor = cb ? arc_combat_get_actor(cb,
+                                      heal_pc ? GAME_CB_PC_ID : GAME_CB_P2_ID) : NULL;
+    if (actor && (!heal_pc || !actor->dead)) actor->hp = *hp;
+    if (heal_pc && poisoned) game_pc_cure_poison(gs, hm);
+    gs->virgil_heal_cd_ms = 8000u;
+    game_trigger_player_oneshot(st, 2u, ARC_ANIM_CAST, 0u);
+    int tx = heal_pc ? p1x : p2x, ty = heal_pc ? p1y : p2y;
+    char msg[24];
+    snprintf(msg, sizeof msg, "+%d HP", *hp - before_hp);
+    game_spawn_vfx(st, tx, ty, 9u, 1u);
+    game_spawn_float_text(st, tx, ty, msg, 0xFF70FF88u);
+    snprintf(gs->status_buf, sizeof gs->status_buf,
+             "Virgil casts Minor Healing on %s (+%d HP%s, %d/%d).",
+             heal_pc ? "Player 1" : "himself", *hp - before_hp,
+             heal_pc && poisoned ? ", cured poison" : "", *hp, max_hp);
+    hm->status_line = gs->status_buf;
+    return 1;
+}
+
 static void game_execute_sleep(real_map_window_state *st, int opt)
 {
     if (!st) return;
@@ -9125,7 +9255,8 @@ static void game_execute_sleep(real_map_window_state *st, int opt)
         if (hm->hour >= 24) { hm->hour -= 24; hm->day++; }
         hm->hp = hm->max_hp;
         hm->fatigue = hm->max_fatigue;
-        hm->p2_hp = hm->p2_max_hp;
+        if (hm->p2_hp <= 0) (void)game_revive_p2(st, 100);
+        else hm->p2_hp = hm->p2_max_hp;
         game_pc_cure_poison(gs, hm);
         hm->sleep_open = 0;
         snprintf(gs->status_buf, sizeof gs->status_buf,
@@ -9138,7 +9269,8 @@ static void game_execute_sleep(real_map_window_state *st, int opt)
         hm->minute = 0;
         hm->hp = hm->max_hp;
         hm->fatigue = hm->max_fatigue;
-        hm->p2_hp = hm->p2_max_hp;
+        if (hm->p2_hp <= 0) (void)game_revive_p2(st, 100);
+        else hm->p2_hp = hm->p2_max_hp;
         game_pc_cure_poison(gs, hm);
         hm->sleep_open = 0;
         snprintf(gs->status_buf, sizeof gs->status_buf,
@@ -9283,6 +9415,7 @@ static void game_travel_arrive(real_map_window_state *st)
     gs->last_p1_ty = ty;
     gs->last_p2_tx = tx - 1;
     gs->last_p2_ty = ty - 1;
+    gs->last_p2_valid = 1u;
 
     if (st->vfs_borrowed) {
         /* ARC-11: persistent travel state keyed by STABLE MOB IDENTITY (the
@@ -10706,39 +10839,37 @@ static void game_tick_live_world(real_map_window_state *st)
 
     if (gs->virgil_heal_cd_ms > dt_ms) gs->virgil_heal_cd_ms -= dt_ms;
     else gs->virgil_heal_cd_ms = 0u;
+    int p2_manual = game_p2_is_human(st) || gs->p2_manual_ticks > 0u;
+    arc_combat_actor *p2_act = cb && arc_combat_get_mode(cb) == ARC_COMBAT_MODE_TB
+        ? arc_combat_get_actor(cb, GAME_CB_P2_ID) : NULL;
     if ((st->coop || gs->virgil_joined) && hm->p2_hp > 0 && hm->hp > 0 &&
-        (hm->hp * 2 <= hm->max_hp || gs->pc_poison_ticks > 0u) &&
+        (!cb || arc_combat_get_mode(cb) != ARC_COMBAT_MODE_TB ||
+         (arc_combat_current_actor(cb) == GAME_CB_P2_ID && p2_act && p2_act->ap >= 4)) &&
+        ((int64_t)hm->hp * (p2_manual ? 4 : 2) <= hm->max_hp || gs->pc_poison_ticks > 0u) &&
         gs->virgil_heal_cd_ms == 0u) {
-        int p1x = game_p1x(st);
-        int p1y = game_p1y(st);
         int p2x = st->rms_vfs.rms.scene.coop.p2x;
         int p2y = st->rms_vfs.rms.scene.coop.p2y;
-        if (game_tile_chebyshev(p1x, p1y, p2x, p2y) <= 6) {
-            int v_heal = 12 + (hm->pc_level > 1 ? (hm->pc_level - 1) * 2 : 0);
-            int cured = (gs->pc_poison_ticks > 0u);
-            int before_hp = hm->hp;
-            hm->hp += v_heal;
-            if (hm->hp > hm->max_hp) hm->hp = hm->max_hp;
-            arc_combat_actor *pc = cb ? arc_combat_get_actor(cb, GAME_CB_PC_ID) : NULL;
-            if (pc && !pc->dead) pc->hp = hm->hp;
-            if (cured) game_pc_cure_poison(gs, hm);
-            gs->virgil_heal_cd_ms = 8000u;
-            game_trigger_player_oneshot(st, 2u, ARC_ANIM_CAST, 0u);
-            game_spawn_vfx(st, p1x, p1y, 9u, 1u);
-            if (hm->hp > before_hp) {
-                char vtxt[24];
-                snprintf(vtxt, sizeof vtxt, "+%d HP", hm->hp - before_hp);
-                game_spawn_float_text(st, p1x, p1y, vtxt, 0xFF70FF88u);
-            }
-            snprintf(gs->status_buf, sizeof gs->status_buf,
-                     "Virgil casts Minor Healing (+%d HP%s, %d/%d).",
-                     hm->hp - before_hp, cured ? ", cured poison" : "",
-                     hm->hp, hm->max_hp);
-            hm->status_line = gs->status_buf;
+        if (game_tile_chebyshev(game_p1x(st), game_p1y(st), p2x, p2y) <= 6) {
+            (void)game_p2_cast_heal(st, 1);
         }
     }
 
-    if (!cb || arc_combat_get_mode(cb) == ARC_COMBAT_MODE_NONE) {
+    int out_of_combat = (!cb || arc_combat_get_mode(cb) == ARC_COMBAT_MODE_NONE);
+    if (out_of_combat && (st->coop || gs->virgil_joined) &&
+        hm->p2_hp > 0 && hm->p2_hp < hm->p2_max_hp) {
+        gs->p2_hp_regen_accum_ms += dt_ms;
+        if (gs->p2_hp_regen_accum_ms >= 9000u) {
+            gs->p2_hp_regen_accum_ms -= 9000u;
+            hm->p2_hp++;
+            if (hm->p2_hp == hm->p2_max_hp) gs->p2_hp_regen_accum_ms = 0u;
+            arc_combat_actor *p2 = cb ? arc_combat_get_actor(cb, GAME_CB_P2_ID) : NULL;
+            if (p2) p2->hp = hm->p2_hp;
+        }
+    } else {
+        gs->p2_hp_regen_accum_ms = 0u;
+    }
+
+    if (out_of_combat) {
         int enc = game_pc_encumbrance_tier(hm);
         int running_now = (gs->p1_gait == 1u && (gs->step_d1x != 0 || gs->step_d1y != 0));
         if (!running_now && (enc < 3 || gs->pc_unconscious) && hm->fatigue < hm->max_fatigue) {
@@ -10997,16 +11128,170 @@ static void game_render_float_texts(real_map_window_state *st, arc_surface *s)
     }
 }
 
+static int game_p2_attack_mob(real_map_window_state *st, int best_mi, const arc_map_mob_meta *m)
+{
+    if (st->rms_vfs.rms.scene.coop.paused) return 0;
+    arc_game_session *gs = &st->game;
+    arc_ui_hud_model *hm = &st->hud_model;
+    int p2x = st->rms_vfs.rms.scene.coop.p2x;
+    int p2y = st->rms_vfs.rms.scene.coop.p2y;
+    int32_t p2_rng = game_p2_attack_range(gs);
+    const arc_walk_win *cb_ww = game_los_walk_win(st);
+    char mname[64];
+    copy_mob_name_str(gs, m, mname, sizeof mname, "Enemy");
+    if (!game_actor_in_attack_range(cb_ww, p2x, p2y, m->tx, m->ty, p2_rng)) {
+        if (game_tile_line_blocked(cb_ww, p2x, p2y, m->tx, m->ty)) {
+            hm->status_line = "Path is blocked by a wall or closed door.";
+        } else {
+            snprintf(gs->status_buf, sizeof gs->status_buf,
+                     "%s is out of Virgil's attack range (%d tiles, range %d).",
+                     mname, game_tile_chebyshev(p2x, p2y, m->tx, m->ty), (int)p2_rng);
+            hm->status_line = gs->status_buf;
+        }
+        return 1;
+    }
+
+    arc_combat *cb = game_cb(gs);
+    game_combat_sync_pc(gs, hm);
+    game_combat_sync_p2(gs, hm);
+    uint32_t mob_id = game_combat_mob_actor(gs, (size_t)best_mi, m, mname);
+    if (mob_id == 0) {
+        snprintf(gs->status_buf, sizeof gs->status_buf,
+                 "%s cannot be fought right now.", mname);
+        hm->status_line = gs->status_buf;
+        return 1;
+    }
+    game_combat_sync_positions(st);
+    int was_in_combat = (arc_combat_get_mode(cb) != ARC_COMBAT_MODE_NONE);
+    game_combat_bind_mob_scripts(gs);
+    if (gs->cb_mob_actor[best_mi] != mob_id) {
+        snprintf(gs->status_buf, sizeof gs->status_buf,
+                 "%s was destroyed before the fight began.", mname);
+        hm->status_line = gs->status_buf;
+        return 1;
+    }
+
+    int tb = hm->combat_tb;
+    (void)arc_combat_set_mode(cb, tb ? ARC_COMBAT_MODE_TB : ARC_COMBAT_MODE_RT);
+    if (tb && arc_combat_current_actor(cb) == 0) {
+        (void)arc_combat_tb_start(cb);
+    }
+    if (!was_in_combat) {
+        arc_campaign_on_combat_begin(&gs->camp, tb);
+    }
+    game_combat_maybe_end(gs);
+    if (gs->cb_mob_actor[best_mi] != mob_id ||
+        arc_combat_get_mode(cb) == ARC_COMBAT_MODE_NONE) {
+        snprintf(gs->status_buf, sizeof gs->status_buf,
+                 "%s was destroyed before the exchange.", mname);
+        hm->status_line = gs->status_buf;
+        return 1;
+    }
+    if (tb) {
+        uint32_t cur = arc_combat_current_actor(cb);
+        if (cur != GAME_CB_P2_ID && cur != GAME_CB_PC_ID && cur != 0u) {
+            game_end_tb_turn(st);
+            if (!gs->cb_mob_actor[best_mi] ||
+                arc_combat_get_mode(cb) == ARC_COMBAT_MODE_NONE) {
+                return 1;
+            }
+        }
+        if (arc_combat_current_actor(cb) != GAME_CB_P2_ID) {
+            hm->status_line = (arc_combat_current_actor(cb) == GAME_CB_PC_ID)
+                ? "Player 1's turn!" : "Not Player 2's turn yet.";
+            return 1;
+        }
+    }
+    gs->p2_combat_stance = 1u;
+    game_sync_player_weapon_art(st, 2u);
+    const arc_combat_actor *mob = arc_combat_get_actor_const(cb, mob_id);
+    int32_t mhp0 = mob ? mob->hp : 0;
+    int rc = arc_combat_attack(cb, ARC_COMBAT_CTRL_P2, GAME_CB_P2_ID, mob_id, 0);
+    const arc_combat_actor *p2a = arc_combat_get_actor_const(cb, GAME_CB_P2_ID);
+    if (p2a) hm->p2_hp = p2a->hp > 0 ? p2a->hp : 0;
+    if (rc == ARC_COMBAT_OK) {
+        uint8_t p2_atk = ((st->rms_vfs.rms.p2_base_aid & 0xFu) < 2u && gs->p2_atk_alt)
+            ? ARC_ANIM_ATTACK2 : ARC_ANIM_ATTACK;
+        gs->p2_atk_alt ^= 1u;
+        game_trigger_player_oneshot(st, 2u, p2_atk, 0u);
+        game_sfx_fire(gs, ARC_SFX_ATTACK, mob_id);
+        if (p2_rng > 1) {
+            game_spawn_projectile(st, p2x, p2y, m->tx, m->ty,
+                                  game_aid_proj_kind(st->rms_vfs.rms.p2_base_aid));
+        }
+    }
+
+    mob = arc_combat_get_actor_const(cb, mob_id);
+    int32_t dealt = (rc == ARC_COMBAT_OK && mob) ? (mhp0 - mob->hp) : 0;
+    if (dealt < 0) dealt = 0;
+    if (dealt > 0) {
+        char dtxt[24];
+        snprintf(dtxt, sizeof dtxt, "-%d", (int)dealt);
+        game_spawn_float_text(st, m->tx, m->ty, dtxt, 0xFFFFE066u);
+        game_sfx_fire(gs, ARC_SFX_HIT, dealt);
+        if (!arc_combat_is_dead(cb, mob_id)) {
+            game_trigger_mob_oneshot(st, (size_t)best_mi, ARC_ANIM_RECOIL, 0u);
+        }
+        game_spawn_vfx(st, m->tx, m->ty, 1u, 0u);
+    } else if (rc == ARC_COMBAT_OK) {
+        game_spawn_float_text(st, m->tx, m->ty, "MISS", 0xFFB8B8B8u);
+    }
+
+    if (arc_combat_is_dead(cb, mob_id)) {
+        gs->mob_hp[best_mi] = 0;
+        game_start_mob_death(st, (size_t)best_mi, 1);
+        int xpv = game_critter_xp_gain(gs, arc_combat_get_actor_const(cb, mob_id));
+        (void)arc_combat_remove_actor(cb, mob_id);
+        gs->cb_mob_actor[best_mi] = 0;
+        game_combat_maybe_end(gs);
+        game_combat_unbind_mob_slot(gs, (size_t)best_mi, mob_id);
+        (void)game_apply_kill_xp_and_sync(gs, hm, cb, xpv, mname, 1);
+        hm->status_line = gs->status_buf;
+        return 1;
+    }
+
+    int32_t mhp_s = (mob && mob->hp > 0) ? mob->hp : 0;
+    if (mhp_s > INT8_MAX) mhp_s = INT8_MAX;
+    gs->mob_hp[best_mi] = (int8_t)mhp_s;
+    if (rc == ARC_COMBAT_ENOAP) {
+        snprintf(gs->status_buf, sizeof gs->status_buf,
+                 "Virgil (P2) has too few action points to attack.");
+    } else if (rc == ARC_COMBAT_ERANGE) {
+        snprintf(gs->status_buf, sizeof gs->status_buf,
+                 "%s is out of Virgil's attack range.", mname);
+    } else if (rc == ARC_COMBAT_EDENIED) {
+        snprintf(gs->status_buf, sizeof gs->status_buf,
+                 "Virgil (P2) cannot attack right now.");
+    } else if (rc != ARC_COMBAT_OK) {
+        snprintf(gs->status_buf, sizeof gs->status_buf,
+                 "No valid attack on %s.", mname);
+    } else if (dealt > 0) {
+        snprintf(gs->status_buf, sizeof gs->status_buf,
+                 "Virgil (P2) hits %s for %d DMG (%s HP: %d/%d).",
+                 mname, (int)dealt, mname, mob ? (int)mob->hp : 0, (int)mob->max_hp);
+    } else {
+        snprintf(gs->status_buf, sizeof gs->status_buf, "Virgil (P2) misses %s.", mname);
+    }
+    hm->status_line = gs->status_buf;
+    return 1;
+}
+
 static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, int target_ty, int max_dist, int as_p2, int drops_only)
 {
     if (!st || !st->game_mode) return 0;
     arc_game_session *gs = &st->game;
     arc_ui_hud_model *hm = &st->hud_model;
 
-    /* 1. Direct click on live Virgil companion (P2) tile */
+    /* 1. Direct click on Virgil companion (P2) tile */
     if (!drops_only && !as_p2 && (st->coop || gs->virgil_joined) && max_dist <= 2 &&
         st->rms_vfs.rms.scene.coop.p2x == target_tx &&
         st->rms_vfs.rms.scene.coop.p2y == target_ty) {
+        int in_cb = (game_cb(gs) && arc_combat_get_mode(game_cb(gs)) != ARC_COMBAT_MODE_NONE);
+        if (hm->p2_hp <= 0) {
+            hm->status_line = "Virgil is unconscious - use Heal skill, Minor Healing, or rest to revive.";
+            return 1;
+        }
+        if (in_cb) return 0;
         game_open_virgil_dialogue(gs, &st->hud, hm);
         return 1;
     }
@@ -11014,13 +11299,22 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
     int p1x = game_p1x(st);
     int p1y = game_p1y(st);
     int use_p2 = (as_p2 && (st->coop || gs->virgil_joined));
-    if (as_p2 && (!use_p2 || drops_only)) return 0;
+    if (as_p2 && !use_p2) return 0;
+    if (use_p2 && st->rms_vfs.rms.scene.coop.paused) {
+        hm->status_line = "Co-op is paused.";
+        return 1;
+    }
+    if (use_p2 && hm->p2_hp <= 0) {
+        hm->status_line = "Virgil (P2) is down and cannot act!";
+        return 1;
+    }
     int actor_x = use_p2 ? st->rms_vfs.rms.scene.coop.p2x : p1x;
     int actor_y = use_p2 ? st->rms_vfs.rms.scene.coop.p2y : p1y;
     uint8_t *actor_rot = use_p2 ? &st->rms_vfs.rms.p2_rot : &st->rms_vfs.rms.p1_rot;
     int32_t p1_rng = game_p1_attack_range(gs);
-    int allow_ranged_self = (!use_p2 && max_dist > 1 && target_tx == p1x && target_ty == p1y);
-    int npc_eff_max = (allow_ranged_self && p1_rng > max_dist) ? (int)p1_rng : max_dist;
+    int32_t actor_rng = use_p2 ? game_p2_attack_range(gs) : p1_rng;
+    int allow_ranged_self = (use_p2 || (max_dist > 1 && target_tx == p1x && target_ty == p1y));
+    int npc_eff_max = (allow_ranged_self && actor_rng > max_dist) ? (int)actor_rng : max_dist;
 
     /* 2. Search loaded map .mobs around target_tx, target_ty */
     int best_mi = -1;
@@ -11037,8 +11331,13 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
                 continue;
             }
             if (m->tx < 0 || m->ty < 0) continue;
-            if (use_p2 && m->object_type != ARC_OBJ_TYPE_PORTAL &&
-                m->object_type != ARC_OBJ_TYPE_SCENERY) {
+            int is_hostile_npc = (m->object_type == ARC_OBJ_TYPE_NPC &&
+                                  gs->mob_hp[mi] > 0 &&
+                                  (m->dialog_script_id <= 0 || gs->cb_mob_actor[mi] != 0u));
+            int is_ground_item = (m->object_type >= ARC_OBJ_TYPE_WEAPON &&
+                                  m->object_type <= ARC_OBJ_TYPE_GENERIC);
+            if (use_p2 && !is_hostile_npc && !is_ground_item &&
+                m->object_type != ARC_OBJ_TYPE_PORTAL && m->object_type != ARC_OBJ_TYPE_SCENERY) {
                 continue;
             }
             if (max_dist > 1 && game_is_merchant_stock_container(gs, m)) continue;
@@ -11047,12 +11346,9 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
             if (dx < 0) dx = -dx;
             if (dy < 0) dy = -dy;
             int d = (dx > dy) ? dx : dy;
-            int is_hostile_npc = (m->object_type == ARC_OBJ_TYPE_NPC &&
-                                  gs->mob_hp[mi] > 0 &&
-                                  (m->dialog_script_id <= 0 || gs->cb_mob_actor[mi] != 0u));
             int eff_limit = is_hostile_npc ? npc_eff_max : max_dist;
             if (d <= eff_limit) {
-                if (is_hostile_npc && max_dist > 1) {
+                if (!use_p2 && is_hostile_npc && max_dist > 1) {
                     int atk_d = game_tile_chebyshev(p1x, p1y, m->tx, m->ty);
                     if (atk_d > p1_rng) continue;
                     if (d > 2 && game_tile_line_blocked(los_ww, p1x, p1y, m->tx, m->ty)) continue;
@@ -11079,7 +11375,7 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
         int best_mob_alive_npc = (best_mi >= 0 &&
             st->rms_vfs.mob_meta[best_mi].object_type == ARC_OBJ_TYPE_NPC &&
             gs->mob_hp[best_mi] > 0 && best_score < 20);
-        if (!use_p2 && best_mi >= 0 &&
+        if (best_mi >= 0 &&
             game_has_closer_ground_drop(st, target_tx, target_ty, max_dist,
                                         actor_x, actor_y, best_md, best_md2,
                                         best_score, best_mob_alive_npc)) {
@@ -11305,7 +11601,7 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
         }
 
         /* Ground items (ARC_OBJ_TYPE_WEAPON = 5 .. ARC_OBJ_TYPE_GENERIC = 14) */
-        if (!use_p2 && m->object_type >= ARC_OBJ_TYPE_WEAPON && m->object_type <= ARC_OBJ_TYPE_GENERIC) {
+        if (m->object_type >= ARC_OBJ_TYPE_WEAPON && m->object_type <= ARC_OBJ_TYPE_GENERIC) {
             if (!gs->mob_looted[best_mi]) {
                 char iname[64];
                 copy_mob_name_str(gs, m, iname, sizeof iname, "Salvaged Zephyr Gear");
@@ -11313,11 +11609,12 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
                     int gold_amt = 25 + (best_mi % 40);
                     hm->pc_gold += gold_amt;
                     gs->mob_looted[best_mi] = 1;
-                    game_trigger_player_oneshot(st, 1u, ARC_ANIM_KNEEL, 0u);
+                    game_trigger_player_oneshot(st, use_p2 ? 2u : 1u, ARC_ANIM_KNEEL, 0u);
                     st->rms_vfs.mob_objs[best_mi].tx = -9999;
                     st->rms_vfs.mob_objs[best_mi].ty = -9999;
                     snprintf(gs->status_buf, sizeof gs->status_buf,
-                             "Picked up %d Gold Coins.", gold_amt);
+                             use_p2 ? "Virgil (P2) picked up %d Gold Coins." :
+                                      "Picked up %d Gold Coins.", gold_amt);
                 } else if (hm->inv_count < GAME_INV_CAP) {
                     /* ARC-01 (audit #7 / gate finding 2): the ground object is
                      * only consumed when the item INSTANCE actually entered
@@ -11327,11 +11624,12 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
                     if (uid != 0) {
                         game_inv_view_add(gs, hm, iname, uid);
                         gs->mob_looted[best_mi] = 1;
-                        game_trigger_player_oneshot(st, 1u, ARC_ANIM_KNEEL, 0u);
+                        game_trigger_player_oneshot(st, use_p2 ? 2u : 1u, ARC_ANIM_KNEEL, 0u);
                         st->rms_vfs.mob_objs[best_mi].tx = -9999;
                         st->rms_vfs.mob_objs[best_mi].ty = -9999;
                         snprintf(gs->status_buf, sizeof gs->status_buf,
-                                 "Picked up %s -> added to Inventory (press I).", iname);
+                                 use_p2 ? "Virgil (P2) picked up %s." :
+                                          "Picked up %s -> added to Inventory (press I).", iname);
                     } else {
                         snprintf(gs->status_buf, sizeof gs->status_buf,
                                  "Cannot pick up %s - it stays on the ground.", iname);
@@ -11390,6 +11688,9 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
          * ARC-03 (audit #3): the whole exchange — initiative, AP gating,
          * to-hit roll, damage vs DR, counter damage, death, XP — is resolved
          * by the arc_combat engine on registered actors (PC/P2/mob). */
+        if (use_p2 && m->object_type == ARC_OBJ_TYPE_NPC && gs->mob_hp[best_mi] > 0) {
+            return game_p2_attack_mob(st, best_mi, m);
+        }
         if (!use_p2 && m->object_type == ARC_OBJ_TYPE_NPC && gs->mob_hp[best_mi] > 0) {
             const arc_walk_win *cb_ww = game_los_walk_win(st);
             if (!game_actor_in_attack_range(cb_ww, p1x, p1y, m->tx, m->ty, p1_rng)) {
@@ -11519,7 +11820,7 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
                 }
                 /* TB initiative (§4): faster combatants act first — run NPC
                  * turns (mob attacks PC, Virgil attacks the mob) until the
-                 * turn ownership returns to the PC. Other engaged actors
+                 * turn ownership reaches a player. Other engaged actors
                  * yield their turn so a foreign actor can never wedge the
                  * round (gate finding 1). */
                 for (int guard = 0;
@@ -11558,6 +11859,12 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
                         }
                         (void)arc_combat_end_turn(cb, ARC_COMBAT_CTRL_AI, cur);
                     } else if (cur == GAME_CB_P2_ID) {
+                        if (game_p2_is_human(st)) {
+                            snprintf(gs->status_buf, sizeof gs->status_buf,
+                                     "Player 2's turn! (Attack, Heal, or Y to End Turn)");
+                            hm->status_line = gs->status_buf;
+                            break;
+                        }
                         int p2x = st->rms_vfs.rms.scene.coop.p2x;
                         int p2y = st->rms_vfs.rms.scene.coop.p2y;
                         int32_t p2_rng = game_p2_attack_range(gs);
@@ -11626,6 +11933,32 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
                     game_combat_unbind_mob_slot(gs, (size_t)best_mi, (uint32_t)mob_id);
                     (void)game_apply_kill_xp_and_sync(gs, hm, cb, xpv, mname, 1);
                     hm->status_line = gs->status_buf;
+                    return 1;
+                }
+                if (arc_combat_current_actor(cb) == GAME_CB_P2_ID) {
+                    const arc_combat_actor *pc = arc_combat_get_actor_const(cb, GAME_CB_PC_ID);
+                    const arc_combat_actor *p2 = arc_combat_get_actor_const(cb, GAME_CB_P2_ID);
+                    if (pc) {
+                        hm->hp = pc->hp > 0 ? pc->hp : 0;
+                        hm->fatigue = pc->fatigue > 0 ? pc->fatigue : 0;
+                        hm->ap = pc->ap;
+                        hm->max_ap = pc->max_ap;
+                        if (pc->hp < pc_hp0) {
+                            (void)arc_mt_break_concentration(cb, &gs->camp.mt_state, GAME_CB_PC_ID);
+                            game_sync_maintained_hud(gs, hm);
+                        }
+                    }
+                    if (p2) hm->p2_hp = p2->hp > 0 ? p2->hp : 0;
+                    for (size_t mi = 0; mi < st->rms_vfs.mob_count && mi < ARC_GAME_MAX_MOBS; mi++) {
+                        uint32_t mid = gs->cb_mob_actor[mi];
+                        if (!mid) continue;
+                        const arc_combat_actor *ma = arc_combat_get_actor_const(cb, mid);
+                        if (ma) {
+                            int32_t mhp_s = ma->hp > 0 ? ma->hp : 0;
+                            if (mhp_s > INT8_MAX) mhp_s = INT8_MAX;
+                            gs->mob_hp[mi] = (int8_t)mhp_s;
+                        }
+                    }
                     return 1;
                 }
             }
@@ -11829,8 +12162,7 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
             }
             /* `dealt` was captured right after the PC swing (above). */
             if (tb) {
-                /* PC turn over: NPCs take their real turns (Virgil strikes,
-                 * the foe counters) before control returns to the PC. */
+                /* NPCs take their turns until the next player turn. */
                 (void)arc_combat_end_turn(cb, ARC_COMBAT_CTRL_P1, GAME_CB_PC_ID);
                 for (int guard = 0;
                      guard < 16 && arc_combat_current_actor(cb) != GAME_CB_PC_ID;
@@ -11870,6 +12202,12 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
                         }
                         (void)arc_combat_end_turn(cb, ARC_COMBAT_CTRL_AI, cur);
                     } else if (cur == GAME_CB_P2_ID) {
+                        if (game_p2_is_human(st)) {
+                            snprintf(gs->status_buf, sizeof gs->status_buf,
+                                     "Player 2's turn! (Attack, Heal, or Y to End Turn)");
+                            hm->status_line = gs->status_buf;
+                            break;
+                        }
                         int32_t mhp_p2 = mob ? mob->hp : 0;
                         int p2x = st->rms_vfs.rms.scene.coop.p2x;
                         int p2y = st->rms_vfs.rms.scene.coop.p2y;
@@ -11937,21 +12275,28 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
                     game_sync_maintained_hud(gs, hm);
                 }
                 (void)game_apply_kill_xp_and_sync(gs, hm, cb, xp_gain, mname, 0);
+                if (tb && arc_combat_current_actor(cb) == GAME_CB_P2_ID && game_p2_is_human(st)) {
+                    snprintf(gs->status_buf, sizeof gs->status_buf,
+                             "Player 2's turn! (Attack, Heal, or Y to End Turn)");
+                }
                 hm->status_line = gs->status_buf;
                 return 1;
             } else {
                 gs->mob_hp[best_mi] = (int8_t)(mob->hp > 0 ? mob->hp : 0);
+                int p2_turn = tb && arc_combat_current_actor(cb) == GAME_CB_P2_ID && game_p2_is_human(st);
                 int32_t taken = pc_hp0 - (pc->hp > 0 ? pc->hp : 0);
                 if (taken < 0) taken = 0;
-                snprintf(gs->status_buf, sizeof gs->status_buf,
-                         "Combat: You hit %s for %d DMG; counters hit you for %d"
-                         " (%s HP: %d/%d, Yours: %d/%d).",
-                         mname, (int)dealt, (int)taken, mname,
-                         (int)gs->mob_hp[best_mi], (int)mob->max_hp,
-                         pc->hp > 0 ? (int)pc->hp : 0, hm->max_hp);
+                if (!p2_turn) {
+                    snprintf(gs->status_buf, sizeof gs->status_buf,
+                             "Combat: You hit %s for %d DMG; counters hit you for %d"
+                             " (%s HP: %d/%d, Yours: %d/%d).",
+                             mname, (int)dealt, (int)taken, mname,
+                             (int)gs->mob_hp[best_mi], (int)mob->max_hp,
+                             pc->hp > 0 ? (int)pc->hp : 0, hm->max_hp);
+                }
                 if (pc && gs->eq_weapon_uid != 0 && gs->eq_weapon_max_hp > 0) {
                     gs->eq_weapon_hp = pc->weapon_hp;
-                    if (pc->weapon_hp <= 0) {
+                    if (!p2_turn && pc->weapon_hp <= 0) {
                         size_t cur_len = strlen(gs->status_buf);
                         if (cur_len + 17 < sizeof gs->status_buf) {
                             snprintf(gs->status_buf + cur_len,
@@ -12001,32 +12346,30 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
     int64_t max_reach = (max_dist > 3) ? (int64_t)max_dist : 3;
     int best_gi = -1;
     int64_t best_gd = (int64_t)max_dist + 1;
-    if (!use_p2) {
-        int64_t best_gd2 = INT64_MAX;
-        for (size_t i = 0; i < ARC_GAME_MAX_GROUND_DROPS; i++) {
-            if (!gs->ground_drops[i].active || gs->ground_drops[i].map_id != gs->active_map_id) continue;
-            int tx = gs->ground_drops[i].tx;
-            int ty = gs->ground_drops[i].ty;
-            int64_t dx = (int64_t)tx - (int64_t)target_tx;
-            if (dx < 0) dx = -dx;
-            int64_t dy = (int64_t)ty - (int64_t)target_ty;
-            if (dy < 0) dy = -dy;
-            int64_t d = (dx > dy) ? dx : dy;
-            if (d > max_dist) continue;
-            int64_t adx = (int64_t)tx - actor_x;
-            int64_t ady = (int64_t)ty - actor_y;
-            if (adx < 0) adx = -adx;
-            if (ady < 0) ady = -ady;
-            int64_t ad = (adx > ady) ? adx : ady;
-            if (ad > max_reach) continue;
-            if (game_tile_line_blocked(ww, actor_x, actor_y, tx, ty)) continue;
-            int64_t d2 = dx * dx + dy * dy;
-            if (d < best_gd || (d == best_gd && d2 < best_gd2)) {
-                best_gi = (int)i;
-                best_gd = d;
-                best_gd2 = d2;
-                if (d2 == 0) break;
-            }
+    int64_t best_gd2 = INT64_MAX;
+    for (size_t i = 0; i < ARC_GAME_MAX_GROUND_DROPS; i++) {
+        if (!gs->ground_drops[i].active || gs->ground_drops[i].map_id != gs->active_map_id) continue;
+        int tx = gs->ground_drops[i].tx;
+        int ty = gs->ground_drops[i].ty;
+        int64_t dx = (int64_t)tx - (int64_t)target_tx;
+        if (dx < 0) dx = -dx;
+        int64_t dy = (int64_t)ty - (int64_t)target_ty;
+        if (dy < 0) dy = -dy;
+        int64_t d = (dx > dy) ? dx : dy;
+        if (d > max_dist) continue;
+        int64_t adx = (int64_t)tx - actor_x;
+        int64_t ady = (int64_t)ty - actor_y;
+        if (adx < 0) adx = -adx;
+        if (ady < 0) ady = -ady;
+        int64_t ad = (adx > ady) ? adx : ady;
+        if (ad > max_reach) continue;
+        if (game_tile_line_blocked(ww, actor_x, actor_y, tx, ty)) continue;
+        int64_t d2 = dx * dx + dy * dy;
+        if (d < best_gd || (d == best_gd && d2 < best_gd2)) {
+            best_gi = (int)i;
+            best_gd = d;
+            best_gd2 = d2;
+            if (d2 == 0) break;
         }
     }
 
@@ -12119,8 +12462,9 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
         } else {
             game_inv_view_add(gs, hm, drop_name, uid);
             gs->ground_drops[best_gi].active = 0;
-            game_trigger_player_oneshot(st, 1u, ARC_ANIM_KNEEL, 0u);
-            snprintf(gs->status_buf, sizeof gs->status_buf, "Picked up %s.", drop_name);
+            game_trigger_player_oneshot(st, use_p2 ? 2u : 1u, ARC_ANIM_KNEEL, 0u);
+            snprintf(gs->status_buf, sizeof gs->status_buf,
+                     use_p2 ? "Virgil (P2) picked up %s." : "Picked up %s.", drop_name);
             hm->status_line = gs->status_buf;
             return 1;
         }
@@ -12345,16 +12689,7 @@ static void game_use_heal_skill(real_map_window_state *st)
         int p1y = game_p1y(st);
         int p2x = st->rms_vfs.rms.scene.coop.p2x;
         int p2y = st->rms_vfs.rms.scene.coop.p2y;
-        if (game_tile_chebyshev(p1x, p1y, p2x, p2y) <= 6) {
-            int rev_hp = (hm->p2_max_hp * 3) / 10;
-            if (rev_hp < 10) rev_hp = 10;
-            hm->p2_hp = rev_hp;
-            arc_combat_actor *p2 = hcb ? arc_combat_get_actor(hcb, GAME_CB_P2_ID) : NULL;
-            if (p2) {
-                p2->dead = 0;
-                p2->hp = rev_hp;
-            }
-            game_spawn_vfx(st, p2x, p2y, 9u, 1u);
+        if (game_tile_chebyshev(p1x, p1y, p2x, p2y) <= 6 && game_revive_p2(st, 30)) {
             v_rev = 1;
         }
     }
@@ -12408,6 +12743,12 @@ static void game_end_tb_turn(real_map_window_state *st)
         uint32_t cur = arc_combat_current_actor(cb);
         if (cur == 0u) break;
         if (cur == GAME_CB_P2_ID) {
+            if (game_p2_is_human(st)) {
+                snprintf(gs->status_buf, sizeof gs->status_buf,
+                         "Player 2's turn! (Attack, Heal, or Y to End Turn)");
+                hm->status_line = gs->status_buf;
+                break;
+            }
             int p2x = st->rms_vfs.rms.scene.coop.p2x;
             int p2y = st->rms_vfs.rms.scene.coop.p2y;
             int32_t p2_rng = game_p2_attack_range(gs);
@@ -12518,7 +12859,7 @@ static void game_end_tb_turn(real_map_window_state *st)
         const arc_combat_actor *ma = arc_combat_get_actor_const(cb, mid);
         if (ma) gs->mob_hp[mi] = (int8_t)(ma->hp > 0 ? ma->hp : 0);
     }
-    if (!kill_msg) {
+    if (!kill_msg && !(arc_combat_current_actor(cb) == GAME_CB_P2_ID && game_p2_is_human(st))) {
         snprintf(gs->status_buf, sizeof gs->status_buf,
                  "Turn Ended: New round (%d/%d AP).",
                  hm->ap, (hm->max_ap > 0) ? hm->max_ap : 12);
@@ -13027,6 +13368,17 @@ static void game_ai_follower_attack(real_map_window_state *st,
     game_combat_maybe_end(gs);
 }
 
+static int game_p2_pad_connected(const real_map_window_state *st)
+{
+    return st && st->coop && !st->coop_disabled && st->roster.pad_id[ARC_P2] != ARC_INPUT_NO_PLAYER;
+}
+
+static int game_p2_is_human(const real_map_window_state *st)
+{
+    return st && st->coop && !st->coop_disabled && st->hud_model.p2_hp > 0 &&
+           (game_p2_pad_connected(st) || st->game.p2_human_active != 0u);
+}
+
 /* ARC-24 1+2+3+4a/4c: one full AI pass over the live actors. p2_step_out
  * (may be NULL) receives the follower's decided step for the pad_p2 feed. */
 static void game_ai_integrate(real_map_window_state *st,
@@ -13105,16 +13457,16 @@ static void game_ai_integrate(real_map_window_state *st,
         fc = NULL;
     }
     if (fc) {
-        /* P2 ownership suspends the AI: a human on the second pad (or recent
-         * manual P2 input) owns the slot — decide returns P2_OWNED and the
-         * host never fights the player for the companion (T-AI-8). */
+        /* A connected P2 pad, recent manual input, or human ownership in
+         * turn-based combat suspends follower AI (T-AI-8). */
         camp->ai_state.cfg.follow_dist_tiles = (hm->follower_cmd_state == 2) ? 1
                                              : (hm->follower_cmd_state == 3) ? 4
                                              : ARC_AI_FOLLOW_DIST_TILES;
         fc->attack_range = game_p2_attack_range(gs);
         fc->p2_controlled =
-            (arc_pad_roster_count(&st->roster) >= 2 ||
-             gs->p2_manual_ticks > 0u) ? 1 : 0;
+            (game_p2_pad_connected(st) ||
+             gs->p2_manual_ticks > 0u ||
+             (game_cb(gs) && arc_combat_get_mode(game_cb(gs)) == ARC_COMBAT_MODE_TB && gs->p2_human_active != 0u)) ? 1 : 0;
     }
 
     /* 1+2: living dynamic .mob NPCs — register on first sight, then sync the
@@ -14490,6 +14842,16 @@ static void real_map_advance_live(real_map_window_state *st)
                     st->game.step_d1x = 0; st->game.step_d1y = 0;
                     st->game.step_d2x = 0; st->game.step_d2y = 0;
                 } else {
+                if ((st->coop || st->game.virgil_joined) && st->hud_model.p2_hp <= 0) {
+                    arc_real_map_scene *rms = &st->rms_vfs.rms;
+                    if (rms->scene.coop.p2 != ARC_COOP_SPECTATE) {
+                        arc_coop_wait_here(&rms->scene.coop);
+                    }
+                    pad_p2.dx = 0; pad_p2.dy = 0;
+                    st->ctl.kb_move[ARC_P2].dx = 0; st->ctl.kb_move[ARC_P2].dy = 0;
+                    st->ctl.p2_has_target = 0; st->ctl.p2_has_path = 0;
+                    st->game.step_d2x = 0; st->game.step_d2y = 0;
+                }
                 if (pad_p1.dx != 0 || pad_p1.dy != 0) {
                     int itx = 0, ity = 0;
                     screen_dir_to_iso_step(pad_p1.dx, pad_p1.dy, &itx, &ity);
@@ -14508,6 +14870,7 @@ static void real_map_advance_live(real_map_window_state *st)
                     pad_p2.dx = (int8_t)itx;
                     pad_p2.dy = (int8_t)ity;
                     st->game.p2_manual_ticks = 180u;
+                    st->game.p2_human_active = 1u;
                 }
                 if (st->ctl.kb_move[ARC_P2].dx != 0 || st->ctl.kb_move[ARC_P2].dy != 0) {
                     int itx = 0, ity = 0;
@@ -14515,6 +14878,7 @@ static void real_map_advance_live(real_map_window_state *st)
                     st->ctl.kb_move[ARC_P2].dx = (int8_t)itx;
                     st->ctl.kb_move[ARC_P2].dy = (int8_t)ity;
                     st->game.p2_manual_ticks = 180u;
+                    st->game.p2_human_active = 1u;
                 }
                 if (st->game.p2_manual_ticks > 0u) {
                     st->game.p2_manual_ticks--;
@@ -14533,7 +14897,7 @@ static void real_map_advance_live(real_map_window_state *st)
                     ai_p2.dx = 0;
                     ai_p2.dy = 0;
                     game_ai_integrate(st, &ai_p2);
-                    if ((st->coop || st->game.virgil_joined) && arc_pad_roster_count(&st->roster) < 2 &&
+                    if ((st->coop || st->game.virgil_joined) && st->hud_model.p2_hp > 0 && !game_p2_pad_connected(st) &&
                         st->game.p2_manual_ticks == 0u &&
                         pad_p2.dx == 0 && pad_p2.dy == 0 &&
                         orig_kb2.dx == 0 && orig_kb2.dy == 0 &&
@@ -14594,6 +14958,7 @@ static void real_map_advance_live(real_map_window_state *st)
                         st->rms_vfs.rms.scene.p2_off_y = -((st->game.step_d2x + st->game.step_d2y) * 20 * rem) / (int)step_div;
                         st->game.last_p2_tx           = cur_p2x;
                         st->game.last_p2_ty           = cur_p2y;
+                        st->game.last_p2_valid = 1u;
                         st->game.p2_idle_ticks        = 0;
                     } else {
                         st->rms_vfs.rms.scene.p2_off_x = 0;
@@ -14613,7 +14978,7 @@ static void real_map_advance_live(real_map_window_state *st)
                 arc_real_map_scene *rms = &st->rms_vfs.rms;
                 uint32_t dt_ms = st->clk.tick_ms ? st->clk.tick_ms : 16u;
                 int has_p2 = (st->coop || gs->virgil_joined) ? 1 : 0;
-                int p2_manual_input = (arc_pad_roster_count(&st->roster) >= 2 ||
+                int p2_manual_input = (game_p2_pad_connected(st) ||
                                        gs->p2_manual_ticks > 0u ||
                                        pad_p2.dx != 0 || pad_p2.dy != 0 ||
                                        orig_kb2.dx != 0 || orig_kb2.dy != 0 ||
@@ -14626,12 +14991,30 @@ static void real_map_advance_live(real_map_window_state *st)
                     st->ctl.has_path = 0;
                     gs->has_pending_interact = 0;
                 }
+                int p2_ko = (has_p2 && st->hud_model.p2_hp <= 0);
+                if (p2_ko) {
+                    if (rms->scene.coop.p2 != ARC_COOP_SPECTATE) {
+                        arc_coop_wait_here(&rms->scene.coop);
+                    }
+                    pad_p2.dx = 0; pad_p2.dy = 0;
+                    st->ctl.kb_move[ARC_P2].dx = 0; st->ctl.kb_move[ARC_P2].dy = 0;
+                    game_clear_p2_path(st);
+                    gs->step_d2x = 0; gs->step_d2y = 0;
+                    gs->p2_step_ms = 0u; gs->p2_step_dur_ms = 0u;
+                    rms->scene.p2_off_x = 0; rms->scene.p2_off_y = 0;
+                    if (gs->p2_oneshot_anim != ARC_ANIM_DEATH) {
+                        game_trigger_player_oneshot(st, 2u, ARC_ANIM_DEATH, 1u);
+                    }
+                }
                 if (ui_modal_paused) {
                     pad_p1.dx = 0; pad_p1.dy = 0;
                     pad_p2.dx = 0; pad_p2.dy = 0;
                     gs->p1_buf_dx = 0;
                     gs->p1_buf_dy = 0;
                     gs->p1_buf_ttl_ms = 0u;
+                    gs->p2_buf_dx = 0;
+                    gs->p2_buf_dy = 0;
+                    gs->p2_buf_ttl_ms = 0u;
                     st->ctl.kb_move[ARC_P1].dx = 0; st->ctl.kb_move[ARC_P1].dy = 0;
                     st->ctl.kb_move[ARC_P2].dx = 0; st->ctl.kb_move[ARC_P2].dy = 0;
                     gs->step_d1x = 0; gs->step_d1y = 0;
@@ -14643,6 +15026,10 @@ static void real_map_advance_live(real_map_window_state *st)
                 } else {
                     gs->p1_buf_ttl_ms = (gs->p1_buf_ttl_ms > dt_ms)
                         ? gs->p1_buf_ttl_ms - dt_ms : 0u;
+                    if (!p2_ko) {
+                        gs->p2_buf_ttl_ms = (gs->p2_buf_ttl_ms > dt_ms)
+                            ? gs->p2_buf_ttl_ms - dt_ms : 0u;
+                    }
                     if (pad_p1.dx != 0 || pad_p1.dy != 0) {
                         int itx = 0, ity = 0;
                         screen_dir_to_iso_step(pad_p1.dx, pad_p1.dy, &itx, &ity);
@@ -14655,24 +15042,26 @@ static void real_map_advance_live(real_map_window_state *st)
                         st->ctl.kb_move[ARC_P1].dx = (int8_t)itx;
                         st->ctl.kb_move[ARC_P1].dy = (int8_t)ity;
                     }
-                    if (pad_p2.dx != 0 || pad_p2.dy != 0) {
+                    if (!p2_ko && (pad_p2.dx != 0 || pad_p2.dy != 0)) {
                         int itx = 0, ity = 0;
                         screen_dir_to_iso_step(pad_p2.dx, pad_p2.dy, &itx, &ity);
                         pad_p2.dx = (int8_t)itx;
                         pad_p2.dy = (int8_t)ity;
                         gs->p2_manual_ticks = 180u;
+                        gs->p2_human_active = 1u;
                     }
-                    if (st->ctl.kb_move[ARC_P2].dx != 0 || st->ctl.kb_move[ARC_P2].dy != 0) {
+                    if (!p2_ko && (st->ctl.kb_move[ARC_P2].dx != 0 || st->ctl.kb_move[ARC_P2].dy != 0)) {
                         int itx = 0, ity = 0;
                         screen_dir_to_iso_step(st->ctl.kb_move[ARC_P2].dx, st->ctl.kb_move[ARC_P2].dy, &itx, &ity);
                         st->ctl.kb_move[ARC_P2].dx = (int8_t)itx;
                         st->ctl.kb_move[ARC_P2].dy = (int8_t)ity;
                         gs->p2_manual_ticks = 180u;
+                        gs->p2_human_active = 1u;
                     }
                     if (gs->p2_manual_ticks > 0u) {
                         gs->p2_manual_ticks--;
                     }
-                    p2_manual_input = (arc_pad_roster_count(&st->roster) >= 2 ||
+                    p2_manual_input = (game_p2_pad_connected(st) ||
                                        gs->p2_manual_ticks > 0u ||
                                        st->ctl.p2_has_target);
                 }
@@ -14718,7 +15107,7 @@ static void real_map_advance_live(real_map_window_state *st)
                         p2_gait = 1u;
                     } else if (!p2_manual_input && p1_gait == 2u) {
                         p2_gait = 2u;
-                    } else if (p2_manual_input && (gs->p1_always_run || in_cb)) {
+                    } else if (p2_manual_input && (gs->p2_always_run || in_cb)) {
                         p2_gait = 1u;
                     }
                 }
@@ -14797,9 +15186,10 @@ static void real_map_advance_live(real_map_window_state *st)
                 }
 
                 int p2_moving = has_p2 && (gs->step_d2x != 0 || gs->step_d2y != 0);
-                int p2_want = has_p2 && (eff_pad_p2.dx != 0 || eff_pad_p2.dy != 0 ||
-                                         st->ctl.kb_move[ARC_P2].dx != 0 || st->ctl.kb_move[ARC_P2].dy != 0 ||
-                                         st->ctl.p2_has_target);
+                int p2_direct = (pad_p2.dx != 0 || pad_p2.dy != 0 ||
+                                 st->ctl.kb_move[ARC_P2].dx != 0 || st->ctl.kb_move[ARC_P2].dy != 0);
+                int p2_want = has_p2 && !p2_ko && (eff_pad_p2.dx != 0 || eff_pad_p2.dy != 0 ||
+                                         p2_direct || st->ctl.p2_has_target || gs->p2_buf_ttl_ms > 0u);
                 int p2_due = 0;
                 if (!ui_modal_paused && has_p2) {
                     if (p2_moving) {
@@ -14807,6 +15197,13 @@ static void real_map_advance_live(real_map_window_state *st)
                         p2_due = (gs->p2_step_dur_ms == 0u || gs->p2_step_ms >= gs->p2_step_dur_ms);
                     } else {
                         p2_due = p2_want;
+                    }
+                    if (p2_moving && !p2_due && p2_manual_input && !p2_ko && p2_direct) {
+                        arc_coop_move dir = (pad_p2.dx != 0 || pad_p2.dy != 0)
+                            ? pad_p2 : st->ctl.kb_move[ARC_P2];
+                        gs->p2_buf_dx = (int8_t)dir.dx;
+                        gs->p2_buf_dy = (int8_t)dir.dy;
+                        gs->p2_buf_ttl_ms = 140u;
                     }
                 }
 
@@ -14839,7 +15236,15 @@ static void real_map_advance_live(real_map_window_state *st)
                         st->ctl.kb_move[ARC_P1].dx = 0;
                         st->ctl.kb_move[ARC_P1].dy = 0;
                     }
-                    if (!p2_due) {
+                    if (p2_due) {
+                        if (!p2_direct && !st->ctl.p2_has_target && gs->p2_buf_ttl_ms > 0u) {
+                            step_p2.dx = gs->p2_buf_dx;
+                            step_p2.dy = gs->p2_buf_dy;
+                        }
+                        gs->p2_buf_dx = 0;
+                        gs->p2_buf_dy = 0;
+                        gs->p2_buf_ttl_ms = 0u;
+                    } else {
                         st->ctl.p2_has_target = 0;
                         st->ctl.p2_has_path = 0;
                         st->ctl.kb_move[ARC_P2].dx = 0;
@@ -14939,6 +15344,7 @@ static void real_map_advance_live(real_map_window_state *st)
                             if (gs->p2_step_ms >= gs->p2_step_dur_ms) gs->p2_step_ms = 0u;
                             gs->last_p2_tx = next_p2x;
                             gs->last_p2_ty = next_p2y;
+                            gs->last_p2_valid = 1u;
                         } else {
                             gs->step_d2x = 0; gs->step_d2y = 0;
                             gs->p2_step_ms = 0u; gs->p2_step_dur_ms = 0u;
@@ -15006,6 +15412,8 @@ static void real_map_advance_live(real_map_window_state *st)
                 }
 
                 if (has_p2) {
+                    uint8_t idle_anim = (!p2_manual_input && gs->p1_lctrl_held)
+                        ? ARC_ANIM_SNEAK_IDLE : ARC_ANIM_IDLE;
                     if (gs->step_d2x != 0 || gs->step_d2y != 0) {
                         uint32_t dur = gs->p2_step_dur_ms ? gs->p2_step_dur_ms : 550u;
                         uint32_t rem = (dur > gs->p2_step_ms) ? (dur - gs->p2_step_ms) : 0u;
@@ -15016,6 +15424,7 @@ static void real_map_advance_live(real_map_window_state *st)
                                                          dt_ms, 1, NULL);
                         gs->last_p2_tx = rms->scene.coop.p2x;
                         gs->last_p2_ty = rms->scene.coop.p2y;
+                        gs->last_p2_valid = 1u;
                         gs->p2_idle_ticks = 0u;
                     } else if (gs->p2_oneshot_anim != 0u) {
                         rms->scene.p2_off_x = 0;
@@ -15026,7 +15435,7 @@ static void real_map_advance_live(real_map_window_state *st)
                                                          dt_ms, 0, &done);
                         if (done && !gs->p2_oneshot_hold) {
                             gs->p2_oneshot_anim = 0u;
-                            rms->p2_anim = gs->p1_lctrl_held ? ARC_ANIM_SNEAK_IDLE : ARC_ANIM_IDLE;
+                            rms->p2_anim = idle_anim;
                             rms->p2_frame = 0u;
                             gs->p2_anim_ms = 0u;
                             game_sync_player_weapon_art(st, 2u);
@@ -15034,7 +15443,6 @@ static void real_map_advance_live(real_map_window_state *st)
                     } else {
                         rms->scene.p2_off_x = 0;
                         rms->scene.p2_off_y = 0;
-                        uint8_t idle_anim = gs->p1_lctrl_held ? ARC_ANIM_SNEAK_IDLE : ARC_ANIM_IDLE;
                         if (rms->p2_anim != idle_anim) {
                             rms->p2_anim = idle_anim;
                             rms->p2_frame = 0u;
@@ -15244,7 +15652,16 @@ static void real_map_advance_live(real_map_window_state *st)
                     if ((st->coop || st->game.virgil_joined) &&
                         st->rms_vfs.rms.scene.coop.p2x == htx &&
                         st->rms_vfs.rms.scene.coop.p2y == hty) {
-                        st->hud_model.hover_text = "Virgil (Follower - Click or press G to talk)";
+                        if (st->hud_model.p2_hp <= 0) {
+                            st->hud_model.hover_text = "Virgil [KO] (Use Heal or Rest to revive)";
+                        } else if (game_p2_is_human(st)) {
+                            snprintf(st->game.hover_buf, sizeof st->game.hover_buf,
+                                     "Virgil [P2] (HP: %d/%d)", st->hud_model.p2_hp,
+                                     st->hud_model.p2_max_hp > 0 ? st->hud_model.p2_max_hp : 80);
+                            st->hud_model.hover_text = st->game.hover_buf;
+                        } else {
+                            st->hud_model.hover_text = "Virgil (Follower - Click or press G to talk)";
+                        }
                     } else {
                         for (size_t mi = 0; mi < st->rms_vfs.mob_count && mi < ARC_GAME_MAX_MOBS; mi++) {
                             const arc_map_mob_meta *m = &st->rms_vfs.mob_meta[mi];
@@ -16073,6 +16490,11 @@ static int real_map_prepare_world_frame(real_map_window_state *st, uint64_t fram
     game_sync_ground_drop_objs(st);
 
     if (st->hud_enabled) {
+        const arc_coop_state *cs = &st->rms_vfs.rms.scene.coop;
+        st->hud_model.p2_leash_state = (cs->p2 == ARC_COOP_SPECTATE) ? 0
+            : (cs->unreachable ? 3
+            : (cs->p2 == ARC_COOP_REGROUP ? 2
+            : (game_p2_is_human(st) ? 1 : 0)));
         if (st->game_mode) {
             if (st->hud_model.town_map_open) {
                 game_update_townmap_view(st);
@@ -17631,16 +18053,8 @@ static void game_handle_key_or_pad(real_map_window_state *st, uint16_t k, int is
                         if ((st->coop || gs->virgil_joined) && hm->p2_hp <= 0) {
                             int p2x = st->rms_vfs.rms.scene.coop.p2x;
                             int p2y = st->rms_vfs.rms.scene.coop.p2y;
-                            if (game_tile_chebyshev(p1x, p1y, p2x, p2y) <= 6) {
-                                int rev_hp = (hm->p2_max_hp * 3) / 10;
-                                if (rev_hp < 10) rev_hp = 10;
-                                hm->p2_hp = rev_hp;
-                                arc_combat_actor *p2 = cb ? arc_combat_get_actor(cb, GAME_CB_P2_ID) : NULL;
-                                if (p2) {
-                                    p2->dead = 0;
-                                    p2->hp = rev_hp;
-                                }
-                                game_spawn_vfx(st, p2x, p2y, 9u, 1u);
+                            if (game_tile_chebyshev(p1x, p1y, p2x, p2y) <= 6 &&
+                                game_revive_p2(st, 30)) {
                                 v_rev = 1;
                             }
                         }
@@ -18362,7 +18776,15 @@ static void game_handle_key_or_pad(real_map_window_state *st, uint16_t k, int is
         } else if (k == ARC_KEY_SPACE && !overlay_or_story) {
             game_toggle_combat_mode(st);
         } else if (k == ARC_KEY_T && !overlay_or_story) {
-            game_end_tb_turn(st);
+            arc_combat *tcb = game_cb(gs);
+            if (st->hud_model.combat_tb && tcb &&
+                arc_combat_get_mode(tcb) == ARC_COMBAT_MODE_TB &&
+                arc_combat_current_actor(tcb) == GAME_CB_P2_ID &&
+                game_p2_is_human(st)) {
+                game_exec_pad_cmd(st, ARC_COOP_OWNER_P2, ARC_CMD_END_TURN);
+            } else {
+                game_end_tb_turn(st);
+            }
         } else if (k == ARC_KEY_F7) {
             (void)game_save_slot(st, 0);
         } else if (k == ARC_KEY_F9) {
@@ -18570,6 +18992,24 @@ static void game_exec_pad_cmd(real_map_window_state *st, int pl, uint16_t cmd)
             }
             return;
         case ARC_CMD_REGROUP:
+            if (st->rms_vfs.rms.scene.coop.p2 != ARC_COOP_SPECTATE) {
+                if (st->rms_vfs.rms.scene.coop.paused) { st->hud_model.status_line = "Co-op is paused."; return; }
+                arc_combat *rcb = game_cb(&st->game);
+                if (rcb && arc_combat_get_mode(rcb) != ARC_COMBAT_MODE_NONE) {
+                    st->hud_model.status_line = "Cannot regroup during combat.";
+                    return;
+                }
+                if (st->hud_model.p2_hp <= 0) {
+                    st->hud_model.status_line = "Virgil is unconscious and cannot regroup.";
+                    return;
+                }
+                arc_coop_world w = arc_scene_coop_world(&st->rms_vfs.rms.scene);
+                arc_coop_regroup(&st->rms_vfs.rms.scene.coop, &w);
+                game_clear_p2_path(st);
+                st->game.last_p2_tx = st->rms_vfs.rms.scene.coop.p2x;
+                st->game.last_p2_ty = st->rms_vfs.rms.scene.coop.p2y;
+                st->game.last_p2_valid = 1u;
+            }
             if (st->hud_model.show_follower_hud) {
                 st->hud_model.follower_cmd_state = 2;
                 (void)arc_campaign_ai_command(&st->game.camp,
@@ -18602,6 +19042,94 @@ static void game_exec_pad_cmd(real_map_window_state *st, int pl, uint16_t cmd)
         default:
             break;
         }
+    } else if (pl == ARC_COOP_OWNER_P2) {
+        if (!st->coop || st->coop_disabled) return;
+        /* SA-19: Keep P2 commands out of story modals. */
+        if (st->hud.story_mode != ARC_HUD_STORY_NONE || st->hud.layout.story_open ||
+            st->hud_model.barter_open || st->hud_model.written_open ||
+            st->hud_model.sleep_open || st->hud_model.schematics_open ||
+            st->hud_model.loot_open || st->hud_model.town_map_open ||
+            st->hud_model.world_map_open || st->hud_model.fate_open ||
+            st->hud_model.follower_menu_open || st->hud_model.spell_rollout_open ||
+            st->hud_model.skill_rollout_open || st->rms_vfs.rms.scene.coop.paused) {
+            return;
+        }
+        switch (cmd) {
+        case ARC_CMD_STAND_ATTACK:
+            if (st->hud.layout.overlay_kind == ARC_UI_OVERLAY_NONE &&
+                !st->hud.layout.story_open && (st->coop || st->game.virgil_joined)) {
+                st->game.p2_manual_ticks = 180u;
+                st->game.p2_human_active = 1u;
+                (void)game_interact_at_tile_for(st, st->rms_vfs.rms.scene.coop.p2x,
+                                                st->rms_vfs.rms.scene.coop.p2y, 4, 1);
+            }
+            return;
+        case ARC_CMD_READY_WEAPON:
+        case ARC_CMD_QUICKSLOT_1:
+            if (st->hud.layout.overlay_kind == ARC_UI_OVERLAY_NONE &&
+                !st->hud.layout.story_open) {
+                st->game.p2_manual_ticks = 180u;
+                st->game.p2_human_active = 1u;
+                (void)game_p2_cast_heal(st, 0);
+            }
+            return;
+        case ARC_CMD_END_TURN:
+        case ARC_CMD_REGROUP:
+            if (st->hud.layout.overlay_kind != ARC_UI_OVERLAY_NONE) return;
+            st->game.p2_human_active = 1u;
+            if (cmd == ARC_CMD_END_TURN && st->hud_model.combat_tb) {
+                arc_combat *cb = game_cb(&st->game);
+                if (cb && arc_combat_get_mode(cb) == ARC_COMBAT_MODE_TB) {
+                    if (arc_combat_current_actor(cb) == GAME_CB_P2_ID) {
+                        if (arc_combat_end_turn(cb, ARC_COMBAT_CTRL_P2, GAME_CB_P2_ID) == ARC_COMBAT_OK) {
+                            if (arc_combat_current_actor(cb) != GAME_CB_PC_ID) {
+                                game_end_tb_turn(st);
+                            } else {
+                                const arc_combat_actor *pc = arc_combat_get_actor_const(cb, GAME_CB_PC_ID);
+                                if (pc) {
+                                    st->hud_model.ap = pc->ap;
+                                    st->hud_model.max_ap = pc->max_ap;
+                                }
+                                st->hud_model.status_line = "Player 2 ended turn.";
+                            }
+                        }
+                    } else {
+                        st->hud_model.status_line = "Not Player 2's turn yet.";
+                    }
+                    return;
+                }
+            }
+            {
+                arc_combat *cb = game_cb(&st->game);
+                if (cb && arc_combat_get_mode(cb) != ARC_COMBAT_MODE_NONE) {
+                    st->hud_model.status_line = "Cannot regroup during combat.";
+                    return;
+                }
+            }
+            if (st->hud_model.p2_hp <= 0) {
+                st->hud_model.status_line = "Virgil (P2) is down and cannot regroup.";
+                return;
+            }
+            if (st->rms_vfs.rms.scene.coop.p2 != ARC_COOP_SPECTATE) {
+                arc_coop_world w = arc_scene_coop_world(&st->rms_vfs.rms.scene);
+                arc_coop_regroup(&st->rms_vfs.rms.scene.coop, &w);
+                game_clear_p2_path(st);
+                st->game.last_p2_tx = st->rms_vfs.rms.scene.coop.p2x;
+                st->game.last_p2_ty = st->rms_vfs.rms.scene.coop.p2y;
+                st->game.last_p2_valid = 1u;
+                st->hud_model.status_line = "Virgil (P2) regrouped.";
+            }
+            return;
+        case ARC_CMD_RUN_TOGGLE:
+            st->game.p2_human_active = 1u;
+            st->game.p2_always_run ^= 1u;
+            st->hud_model.status_line = st->game.p2_always_run
+                ? "Player 2 Always Run: ON" : "Player 2 Always Run: OFF";
+            return;
+        default:
+            if (game_any_hud_modal_open(&st->hud_model)) return;
+            break;
+        }
     }
     arc_ui_hud_cmd(&st->hud, pl, cmd);
     if (st->hud.layout.overlay_kind == ARC_UI_OVERLAY_INVENTORY)
@@ -18611,8 +19139,8 @@ static void game_exec_pad_cmd(real_map_window_state *st, int pl, uint16_t cmd)
 
 static void real_map_sync_roster(real_map_window_state *st, uint32_t t)
 {
-    if (arc_pad_roster_count(&st->roster) < 2) st->pad_lx[ARC_P2] = st->pad_ly[ARC_P2] = 0;
-    if (arc_pad_roster_count(&st->roster) == 0) st->pad_lx[ARC_P1] = st->pad_ly[ARC_P1] = 0;
+    if (!game_p2_pad_connected(st)) st->pad_lx[ARC_P2] = st->pad_ly[ARC_P2] = 0;
+    if (st->roster.pad_id[ARC_P1] == ARC_INPUT_NO_PLAYER) st->pad_lx[ARC_P1] = st->pad_ly[ARC_P1] = 0;
     arc_input_event rel[16];
     int n;
     while ((n = arc_input_sdl_set_roster(&st->input_sdl, &st->roster, t, rel,
@@ -18635,7 +19163,8 @@ static void real_map_sync_roster(real_map_window_state *st, uint32_t t)
                 if (st->hud_enabled) {
                     for (int k = q0; k < st->act_q.len; k++) {
                         if (st->act_q.buf[k].type == ARC_ACT_MENU || st->act_q.buf[k].type == ARC_ACT_HOTKEY) {
-                            game_exec_pad_cmd(st, ARC_COOP_OWNER_P2, st->act_q.buf[k].code);
+                            if (st->coop && !st->coop_disabled)
+                                game_exec_pad_cmd(st, ARC_COOP_OWNER_P2, st->act_q.buf[k].code);
                         }
                     }
                 }
@@ -18647,7 +19176,9 @@ static void real_map_sync_roster(real_map_window_state *st, uint32_t t)
 static void real_map_feed_event(real_map_window_state *st, const arc_input_event *ev)
 {
     if (!st || !ev) return;
-    if (ev->type == ARC_EV_PAD_AXIS && (ev->device == ARC_P1 || ev->device == ARC_P2)) {
+    if (ev->type == ARC_EV_PAD_AXIS && (ev->device == ARC_P1 ||
+        (ev->device == ARC_P2 && st->coop && !st->coop_disabled))) {
+        if (st->game_mode && ev->device == ARC_P2) st->game.p2_human_active = 1u;
         if (ev->code == ARC_PAD_AXIS_LX) st->pad_lx[ev->device] = ev->value;
         else if (ev->code == ARC_PAD_AXIS_LY) st->pad_ly[ev->device] = ev->value;
     }
@@ -18674,6 +19205,19 @@ static void real_map_feed_event(real_map_window_state *st, const arc_input_event
         }
     }
     if (st->game_mode && ev->type == ARC_EV_KEY && ev->value == 1) {
+        if (st->coop && !st->coop_disabled && (ev->code == ARC_KEY_RCTRL || ev->code == ARC_KEY_RSHIFT)) {
+            if (st->game.screen == ARC_GAME_INGAME &&
+                st->hud.story_mode == ARC_HUD_STORY_NONE &&
+                !st->hud.layout.story_open &&
+                !game_any_hud_modal_open(&st->hud_model) &&
+                st->hud.layout.overlay_kind == ARC_UI_OVERLAY_NONE &&
+                !st->rms_vfs.rms.scene.coop.paused) {
+                st->game.p2_human_active = 1u;
+                game_exec_pad_cmd(st, ARC_COOP_OWNER_P2,
+                                  ev->code == ARC_KEY_RCTRL ? ARC_CMD_STAND_ATTACK : ARC_CMD_QUICKSLOT_1);
+            }
+            return;
+        }
         game_handle_key_or_pad(st, ev->code, 0);
         if (st->game.screen != ARC_GAME_INGAME ||
             st->hud.story_mode == ARC_HUD_STORY_DIALOGUE ||
@@ -18696,24 +19240,55 @@ static void real_map_feed_event(real_map_window_state *st, const arc_input_event
     }
     if (st->game_mode && ev->type == ARC_EV_PAD_BUTTON && ev->value == 1) {
         if (ev->device == ARC_P2) {
+            if (!st->coop || st->coop_disabled) return;
             if (st->game.screen != ARC_GAME_INGAME ||
-                st->hud.story_mode == ARC_HUD_STORY_DIALOGUE ||
+                st->hud.story_mode != ARC_HUD_STORY_NONE || st->hud.layout.story_open ||
                 game_any_hud_modal_open(&st->hud_model)) {
                 return;
             }
+            st->game.p2_human_active = 1u;
             if (st->hud.layout.overlay_kind != ARC_UI_OVERLAY_NONE) {
                 if (st->hud.layout.overlay_owner != ARC_COOP_OWNER_P2) {
                     return;
                 }
-            } else if (ev->code == ARC_PAD_A) {
-                st->game.p2_manual_ticks = 180u;
-                if (!st->p2_aim_seen && (st->coop || st->game.virgil_joined)) {
-                    int p2x = st->rms_vfs.rms.scene.coop.p2x;
-                    int p2y = st->rms_vfs.rms.scene.coop.p2y;
-                    (void)game_interact_at_tile_for(st, p2x, p2y, 3, 1);
+                if (ev->code == ARC_PAD_B) {
+                    (void)arc_ui_hud_key(&st->hud, ARC_COOP_OWNER_P2, ARC_KEY_ESC);
+                    return;
                 }
-            } else if (ev->code == ARC_PAD_START || ev->code == ARC_PAD_B) {
-                game_handle_key_or_pad(st, ev->code, 1);
+            } else {
+                switch (ev->code) {
+                case ARC_PAD_A: {
+                    if (st->rms_vfs.rms.scene.coop.paused) return;
+                    int tx = st->rms_vfs.rms.scene.coop.p2x;
+                    int ty = st->rms_vfs.rms.scene.coop.p2y;
+                    st->game.p2_manual_ticks = 180u;
+                    if (st->p2_aim_seen &&
+                        arc_scene_screen_to_tile(&st->rms_vfs.rms.scene.proj,
+                                                 arc_scene_camera(&st->rms_vfs.rms.scene),
+                                                 st->pad_p2.cx, st->pad_p2.cy, &tx, &ty) != 0) {
+                        return;
+                    }
+                    (void)game_interact_at_tile_for(st, tx, ty, 4, 1);
+                    return;
+                }
+                case ARC_PAD_X:
+                    game_exec_pad_cmd(st, ARC_COOP_OWNER_P2, ARC_CMD_QUICKSLOT_1);
+                    return;
+                case ARC_PAD_Y:
+                    game_exec_pad_cmd(st, ARC_COOP_OWNER_P2, ARC_CMD_END_TURN);
+                    return;
+                case ARC_PAD_B:
+                    game_clear_p2_path(st);
+                    return;
+                case ARC_PAD_START: {
+                    int np = !st->rms_vfs.rms.scene.coop.paused;
+                    arc_coop_set_break(&st->rms_vfs.rms.scene.coop, np);
+                    st->hud_model.status_line = np ? "Co-op Paused (P2 START)." : "Co-op Resumed.";
+                    return;
+                }
+                default:
+                    break;
+                }
             }
         } else {
             game_handle_key_or_pad(st, ev->code, 1);
@@ -18788,7 +19363,7 @@ static void real_map_feed_event(real_map_window_state *st, const arc_input_event
                     }
                 }
             }
-        } else if (ev->device == ARC_P2) {
+        } else if (ev->device == ARC_P2 && st->coop && !st->coop_disabled) {
             int q0 = st->act_q.len;
             arc_pad_feed(&st->pad_p2, ev, &st->bindings_p2, &st->act_q);
             if (st->hud_enabled && (!st->game_mode || st->game.screen == ARC_GAME_INGAME)) {
@@ -18828,14 +19403,55 @@ static void real_map_event(void *ctx, const union SDL_Event *uev)
         SDL_Joystick *j = SDL_GameControllerGetJoystick(c);
         int32_t id = (int32_t)SDL_JoystickInstanceID(j);
         arc_coop_live_sdl_remember_pad(st->pad, st->pad_id, c, id);
-        arc_pad_roster_add(&st->roster, id);
+        int slot = arc_pad_roster_add(&st->roster, id);
         real_map_sync_roster(st, t);
+        if (slot == ARC_P2 && st->game_mode && !st->coop_disabled) {
+            st->game.p2_human_active = 1u;
+            st->coop = 1;
+            st->ctl.coop = 1;
+            st->hud.coop_active = 1;
+            st->hud_model.coop_active = 1;
+            st->hud_model.show_follower_hud = 1;
+            st->game.camp.cfg.p2_present = 1;
+            arc_coop_owned_set_p2(&st->game.camp.coop_owned, 1);
+            if (st->rms_vfs.rms.scene.coop.p2 == ARC_COOP_SPECTATE) {
+                arc_coop_world w = arc_scene_coop_world(&st->rms_vfs.rms.scene);
+                int p2x, p2y;
+                if (st->game.last_p2_valid) {
+                    p2x = st->game.last_p2_tx;
+                    p2y = st->game.last_p2_ty;
+                } else {
+                    p2x = game_p1x(st) - 1;
+                    p2y = game_p1y(st) - 1;
+                }
+                arc_coop_join(&st->rms_vfs.rms.scene.coop, 0, p2x, p2y, &w);
+                st->game.last_p2_tx = st->rms_vfs.rms.scene.coop.p2x;
+                st->game.last_p2_ty = st->rms_vfs.rms.scene.coop.p2y;
+                st->game.last_p2_valid = 1u;
+            }
+            st->pad_lx[ARC_P2] = st->pad_ly[ARC_P2] = 0;
+            st->hud_model.status_line = "Player 2 joined (Local Co-op ON)!";
+        }
         break;
     }
     case SDL_CONTROLLERDEVICEREMOVED: {
         int32_t id = (int32_t)ev->cdevice.which;
-        arc_pad_roster_remove(&st->roster, id);
+        int slot = arc_pad_roster_remove(&st->roster, id);
         real_map_sync_roster(st, t);
+        if (slot == ARC_P2 && st->game_mode) {
+            arc_coop_set_break(&st->rms_vfs.rms.scene.coop, 0);
+            if (st->rms_vfs.rms.scene.coop.p2 != ARC_COOP_SPECTATE) {
+                st->game.last_p2_tx = st->rms_vfs.rms.scene.coop.p2x;
+                st->game.last_p2_ty = st->rms_vfs.rms.scene.coop.p2y;
+                st->game.last_p2_valid = 1u;
+            }
+            st->pad_lx[ARC_P2] = st->pad_ly[ARC_P2] = 0;
+            st->game.p2_manual_ticks = 0u;
+            st->game.p2_human_active = 0u;
+            game_clear_p2_path(st);
+            arc_coop_owned_set_p2(&st->game.camp.coop_owned, 0);
+            st->hud_model.status_line = "Player 2 disconnected — Virgil returned to AI follow.";
+        }
         arc_coop_live_sdl_forget_pad(st->pad, st->pad_id, id);
         break;
     }
@@ -19816,6 +20432,7 @@ int main(int argc, char **argv)
             if (st_win.gpu_inited || st_win.hud_gpu_px) real_map_gpu_shutdown(&st_win);
             memset(&st_win, 0, sizeof st_win);
             st_win.coop = coop;
+            st_win.coop_disabled = no_coop;
             st_win.live = (want_window && frames == 0);
             st_win.gfx_quality = gfx_quality >= 0 ? gfx_quality :
                 st_win.live && game_mode ? arc_main_default_live_gfx_quality() : 0;

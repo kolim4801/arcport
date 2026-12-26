@@ -248,9 +248,8 @@ static arc_coop_move ctl_slide(const arc_realmap_ctl *ctl, int from_x, int from_
  * must land on a walkable tile inside the camera rect. A blocked or
  * out-of-window click snaps to the nearest walkable tile inside the camera
  * rect, found in deterministic Chebyshev rings (dy outer, dx inner) of radius
- * <= ARC_CTL_P2_SNAP around the click. Without a grid (or when nothing
- * walkable is nearby) the raw tile passes through so the legacy greedy
- * planner owns it exactly like a P1 click (B-105 behaviour). */
+ * <= ARC_CTL_P2_SNAP around the click. Without a grid the raw tile passes
+ * through; if visibility is enforced and no candidate exists, P2 stays put. */
 #define ARC_CTL_P2_SNAP 8
 
 static void ctl_clamp_p2_target(const arc_realmap_ctl *ctl, int tx, int ty,
@@ -261,6 +260,9 @@ static void ctl_clamp_p2_target(const arc_realmap_ctl *ctl, int tx, int ty,
     if (!ctl->grid || !ctl->scene) return;
 
     arc_coop_cam cam = arc_scene_camera(ctl->scene);
+    arc_coop_world w = arc_scene_coop_world(ctl->scene);
+    int check_visibility = ctl->coop && ctl->scene->coop.p2 != ARC_COOP_SPECTATE &&
+                           arc_coop_map_valid(&w);
     for (int r = 0; r <= ARC_CTL_P2_SNAP; r++) {
         for (int dy = -r; dy <= r; dy++) {
             for (int dx = -r; dx <= r; dx++) {
@@ -272,13 +274,19 @@ static void ctl_clamp_p2_target(const arc_realmap_ctl *ctl, int tx, int ty,
                 if (gx < 0 || gy < 0 ||
                     (uint32_t)gx >= ctl->grid->w ||
                     (uint32_t)gy >= ctl->grid->h) continue;
-                if (arc_walk_grid_walkable(ctl->grid, gx, gy)) {
+                if (arc_walk_grid_walkable(ctl->grid, gx, gy) &&
+                    (!check_visibility ||
+                     arc_coop_in_visibility(&ctl->scene->coop, wx, wy, &w))) {
                     *out_x = wx;
                     *out_y = wy;
                     return;
                 }
             }
         }
+    }
+    if (check_visibility) {
+        *out_x = ctl->scene->coop.p2x;
+        *out_y = ctl->scene->coop.p2y;
     }
 }
 

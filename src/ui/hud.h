@@ -67,6 +67,7 @@ typedef struct {
     int                show_follower_hud; /* 1 = Virgil/P2 portrait badge visible */
     int                p2_hp;
     int                p2_max_hp;
+    int                p2_leash_state; /* 0=AI, 1=P2 active, 2=REGROUP, 3=UNREACH */
     arc_hud_story_mode story_mode;
 
     /* Dialogue view fields */

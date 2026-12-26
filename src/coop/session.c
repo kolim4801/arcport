@@ -72,4 +72,9 @@ void arc_coop_session_tick(arc_coop_session *s, arc_coop_move p1, arc_coop_move 
     arc_coop_move none = { 0, 0 };
     if (!arc_coop_session_p2_active(s)) p2 = none; /* no companion under P2 */
     arc_coop_tick(&s->coop, p1, p2, w);
+    if (s->coop.p2 != ARC_COOP_SPECTATE) {
+        s->companion_x = s->coop.p2x;
+        s->companion_y = s->coop.p2y;
+        s->companion_known = 1;
+    }
 }

@@ -170,6 +170,8 @@ static int map_key(SDL_Scancode sc)
     case SDL_SCANCODE_TAB:    return ARC_KEY_TAB;
     case SDL_SCANCODE_LSHIFT: return ARC_KEY_LSHIFT;
     case SDL_SCANCODE_LCTRL:  return ARC_KEY_LCTRL;
+    case SDL_SCANCODE_RCTRL:  return ARC_KEY_RCTRL;
+    case SDL_SCANCODE_RSHIFT: return ARC_KEY_RSHIFT;
     case SDL_SCANCODE_F7:     return ARC_KEY_F7;
     case SDL_SCANCODE_F5:     return ARC_KEY_F7;
     case SDL_SCANCODE_F9:     return ARC_KEY_F9;

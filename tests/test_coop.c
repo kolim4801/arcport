@@ -72,6 +72,28 @@ static void test_join_leave(void)
     EXPECT(s.p2 == ARC_COOP_SPECTATE && s.slot == -1);
 }
 
+static void test_join_snaps_to_walkable(void)
+{
+    fake_map m;
+    memset(&m, 1, sizeof(m));
+    arc_coop_world w = make_world(&m);
+    arc_coop_state s;
+    arc_coop_init(&s, NULL, 18, 15);
+    m.wall[15][18] = 0;
+    m.wall[13][24] = 0;
+    m.wall[13][25] = 0;
+    m.wall[14][22] = 0;
+    m.wall[12][21] = 0;
+
+    arc_coop_join(&s, 0, 24, 15, &w);
+    EXPECT(s.p2x == 24 && s.p2y == 13);
+    EXPECT(s.p2 == ARC_COOP_CONTROLLED && s.slot == 0);
+
+    arc_coop_join(&s, 0, 30, 15, &w);
+    EXPECT(s.p2x == s.p1x && s.p2y == s.p1y);
+    EXPECT(s.p2 == ARC_COOP_CONTROLLED);
+}
+
 static void test_boundary_exact(void)
 {
     fake_map m; map_clear(&m);
@@ -517,6 +539,27 @@ static void test_regroup(void)
     EXPECT(arc_coop_in_visibility(&s, s.p2x, s.p2y, &w));
 }
 
+static void test_regroup_unsticks_controlled_companion(void)
+{
+    fake_map m; map_clear(&m);
+    for (int y = 0; y < MH; y++) map_wall(&m, 25, y);
+    arc_coop_world w = make_world(&m);
+    arc_coop_state s;
+    arc_coop_move left = { -1, 0 }, none = { 0, 0 };
+    arc_coop_init(&s, NULL, 26 - ARC_COOP_LEASH_RADIUS_TILES, 15);
+    arc_coop_join(&s, 0, 26, 15, &w);
+    arc_coop_tick(&s, left, none, &w);
+    EXPECT(s.p2 == ARC_COOP_CONTROLLED && s.unreachable);
+
+    arc_coop_regroup(&s, &w);
+    EXPECT(s.p2x == 26 && s.p2y == 15 && s.unreachable);
+
+    m.wall[15][25] = 0;
+    arc_coop_regroup(&s, &w);
+    EXPECT(s.p2x == s.p1x + 2 && s.p2y == s.p1y);
+    EXPECT(s.p2 == ARC_COOP_CONTROLLED && !s.unreachable);
+}
+
 static void test_transition(void)
 {
     fake_map m; map_clear(&m);
@@ -731,6 +774,7 @@ int main(void)
 {
     test_cfg();
     test_join_leave();
+    test_join_snaps_to_walkable();
     test_boundary_exact();
     test_boundary_clamp_p2();
     test_diagonal();
@@ -748,6 +792,7 @@ int main(void)
     test_unreachable_cleared();
     test_wait_here();
     test_regroup();
+    test_regroup_unsticks_controlled_companion();
     test_transition();
     test_camera_clamp();
     test_visibility_viewport();

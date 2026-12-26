@@ -52,21 +52,21 @@ static void frame_rect(uint32_t *buf, int w, int h, int x, int y, int rw, int rh
     for (i = y; i < y + rh; i++) { put_px(buf, w, h, x, i, c); put_px(buf, w, h, x + rw - 1, i, c); }
 }
 
+/* Dim a colour by half, channels only. */
+static uint32_t dim(uint32_t c)
+{
+    return 0xFF000000u | ((c >> 1) & 0x007F7F7Fu);
+}
+
 /* State swatch colour for the current leash state (unreachable overrides). */
 static uint32_t state_colour(const arc_coop_state *s)
 {
-    if (s->unreachable) return COL_UNREACH;
+    if (s->unreachable) return ((s->tick & 8u) != 0u) ? dim(COL_UNREACH) : COL_UNREACH;
     switch (s->p2) {
     case ARC_COOP_CONTROLLED: return COL_CONTROL;
     case ARC_COOP_REGROUP:    return COL_REGROUP;
     default:                  return COL_SPECTATE;
     }
-}
-
-/* Dim a colour by half (used to show the global break/pause), channels only. */
-static uint32_t dim(uint32_t c)
-{
-    return 0xFF000000u | ((c >> 1) & 0x007F7F7Fu);
 }
 
 void arc_coop_overlay_draw(uint32_t *buf, int w, int h,
@@ -88,6 +88,8 @@ void arc_coop_overlay_draw(uint32_t *buf, int w, int h,
     ch = h / cam.h;
     if (cw <= 0 || ch <= 0) return;
     inset = imin_(cw, ch) / 4; /* marker inset inside its cell */
+    sc = state_colour(s);
+    if (s->paused) sc = dim(sc);
 
     /* Leash visibility boundary: outline every on-screen tile that is on the
      * edge of P1's current visibility (a visible tile with a non-visible
@@ -120,15 +122,21 @@ void arc_coop_overlay_draw(uint32_t *buf, int w, int h,
      * when there is no companion under P2 control), and only when on-screen:
      * a REGROUP companion may be arbitrarily far away. */
     if (s->p2 != ARC_COOP_SPECTATE && in_cam(cam, s->p2x, s->p2y)) {
+        int x = (s->p2x - cam.x) * cw + inset;
+        int y = (s->p2y - cam.y) * ch + inset;
         uint32_t c2 = (s->p2 == ARC_COOP_CONTROLLED) ? COL_P2 : dim(COL_P2);
         if (s->paused) c2 = dim(c2);
-        fill_rect(buf, w, h, (s->p2x - cam.x) * cw + inset,
-                  (s->p2y - cam.y) * ch + inset, mw, mh, c2);
+        if (s->unreachable) {
+            int left = x > 0 ? x - 1 : 0;
+            int top = y > 0 ? y - 1 : 0;
+            int right = x + mw < w ? x + mw + 1 : w;
+            int bottom = y + mh < h ? y + mh + 1 : h;
+            frame_rect(buf, w, h, left, top, right - left, bottom - top, sc);
+        }
+        fill_rect(buf, w, h, x, y, mw, mh, c2);
     }
 
     /* Leash-state swatch, top-left corner. */
-    sc = state_colour(s);
-    if (s->paused) sc = dim(sc);
     sw = imin_(w, h) / 20; if (sw < 4) sw = 4;
     fill_rect(buf, w, h, 2, 2, sw, sw, sc);
     frame_rect(buf, w, h, 2, 2, sw, sw, 0xFF000000u);

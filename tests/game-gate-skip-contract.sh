@@ -14,7 +14,7 @@ cmake=$3
 ctest=$4
 # Scratch (incl. the throwaway CMake configure) must honor TMPDIR and never
 # fall back to a /tmp tmpfs — default to the project-wide scratch disk.
-scratch=${TMPDIR:-${TMPDIR:-/tmp}}
+scratch=${TMPDIR:-/var/tmp}
 mkdir -p "$scratch" || scratch=.
 tmp=$(mktemp -d "$scratch/game-gate-skip.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM

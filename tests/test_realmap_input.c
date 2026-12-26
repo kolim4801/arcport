@@ -749,6 +749,17 @@ static void test_p2_click_to_move_unit(void)
     EXPECT(ctl.p2_target_tx == 12 && ctl.p2_target_ty == 9);
     EXPECT(ctl.p2_has_path == 1);
 
+    /* A click inside the camera but outside the leash snaps to visibility. */
+    sc.los.sight_tiles = 2;
+    sc.coop.cfg.leash_radius_tiles = 2;
+    arc_coop_world w = arc_scene_coop_world(&sc);
+    EXPECT(!arc_coop_in_visibility(&sc.coop, 15, 10, &w));
+    p2_click_tile(&ctl, &sc, 15, 10, ARC_PRIM_MOD_SHIFT);
+    EXPECT(arc_coop_in_visibility(&sc.coop, ctl.p2_target_tx,
+                                  ctl.p2_target_ty, &w));
+    sc.los.sight_tiles = 7;
+    sc.coop.cfg.leash_radius_tiles = 7;
+
     /* 4. A direct P2 pad intent overrides and clears the companion target. */
     arc_realmap_ctl_tick(&ctl, zero, (arc_coop_move){ 1, 0 });
     EXPECT(ctl.p2_has_target == 0);

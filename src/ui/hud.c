@@ -2397,9 +2397,23 @@ static void hud_render_skinned(arc_ui_hud *hud, arc_surface *surf,
             arc_surface_fill_rect(surf, (arc_rect){ fx + 3, fy + 43, 34, 3 }, 0xFF2878D8u);
         }
         arc_ui_blit_slice(surf, &sk->follower_frame, fx, fy);
-        arc_ui_hud_draw_text_centered(hud, surf, (p2_hp <= 0) ? "Virgil[KO]" : "Virgil",
-                                      fx + 20, fy + sk->follower_frame.h + 9,
-                                      (p2_hp <= 0) ? 0xFFFF7070u : 0xFFE8DCC0u);
+        const char *label = "Virgil";
+        uint32_t color = 0xFFE8DCC0u;
+        if (p2_hp <= 0) {
+            label = "Virgil[KO]";
+            color = 0xFFFF7070u;
+        } else if (model && model->p2_leash_state == 3) {
+            label = "Virgil[UNR]";
+            color = 0xFFFF5050u;
+        } else if (model && model->p2_leash_state == 2) {
+            label = "Virgil[RGP]";
+            color = 0xFFFFD040u;
+        } else if (model && model->p2_leash_state == 1) {
+            label = "Virgil[P2]";
+            color = 0xFF70FF88u;
+        }
+        arc_ui_hud_draw_text_centered(hud, surf, label,
+                                      fx + 20, fy + sk->follower_frame.h + 9, color);
     }
 
     /* 3. Center full-screen windows (y = 41, 800x400) */

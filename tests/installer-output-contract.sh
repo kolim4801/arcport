@@ -13,7 +13,7 @@ inst=$src/packaging/linux/install
 [ -f "$inst" ] || { echo "installer-output-contract: installer missing"; exit 1; }
 
 # Scratch honors TMPDIR, never a /tmp tmpfs (project-wide scratch disk).
-scratch=${TMPDIR:-${TMPDIR:-/tmp}}
+scratch=${TMPDIR:-/var/tmp}
 mkdir -p "$scratch" || scratch=.
 tmp=$(mktemp -d "$scratch/arc36-installer-out.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM

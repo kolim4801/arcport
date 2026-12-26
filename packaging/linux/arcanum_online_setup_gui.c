@@ -22,7 +22,7 @@
 #include <unistd.h>
 
 #ifndef ARCANUM_SETUP_VERSION
-#define ARCANUM_SETUP_VERSION "2.0.0"
+#define ARCANUM_SETUP_VERSION "2.1.0"
 #endif
 
 enum {

@@ -102,6 +102,33 @@ int main(void)
         }
     }
 
+    /* Unreachable pulses both the swatch and the P2 border every eight ticks. */
+    arc_coop_cam cam = arc_coop_camera(&s, &w);
+    int cw = W / cam.w, ch = H / cam.h;
+    int inset = (cw < ch ? cw : ch) / 4;
+    int p2x = (s.p2x - cam.x) * cw + inset;
+    int p2y = (s.p2y - cam.y) * ch + inset;
+    int border = (p2y - 1) * W + p2x;
+    s.unreachable = 1;
+    s.tick = 0;
+    for (i = 0; i < W * H; i++) a[i] = FILL;
+    arc_coop_overlay_draw(a, W, H, &s, &w);
+    EXPECT(a[3 * W + 3] == 0xFFE02020u);
+    EXPECT(a[border] == 0xFFE02020u);
+    EXPECT(a[p2y * W + p2x] == 0xFFFF8000u);
+
+    s.tick = 8;
+    for (i = 0; i < W * H; i++) b[i] = FILL;
+    arc_coop_overlay_draw(b, W, H, &s, &w);
+    EXPECT(b[3 * W + 3] == 0xFF701010u);
+    EXPECT(b[border] == 0xFF701010u);
+    EXPECT(b[p2y * W + p2x] == a[p2y * W + p2x]);
+
+    s.tick = 16;
+    for (i = 0; i < W * H; i++) b[i] = FILL;
+    arc_coop_overlay_draw(b, W, H, &s, &w);
+    EXPECT(memcmp(a, b, sizeof(uint32_t) * W * H) == 0);
+
     free(a); free(b);
     if (!fails) puts("coop_overlay: OK");
     return fails != 0;

@@ -37,7 +37,7 @@ Local CI: `tools/ci-local.sh`. Licence: code GPL-3.0-or-later (`LICENSE`), docs 
 - `arcport --data <install_dir> --input-script script.txt [--map-index N] [--frames N] [--screenshot-internal out.png] [--stats]`: headless deterministic input replay on a fixed 16 ms logic clock.
 - `arcport --data <install_dir> --game --window [--coop]`: full interactive front-end and campaign mode (`--start-state` selects initial screen).
 - `arcport --play-bik <movie.bik> [--frames N] [--screenshot-internal out.png]`: play through an optional runtime `ffmpeg` process, or use the clean-room `BIKf..BIKi` demux and frame-preview fallback.
-- `sh tools/make-release.sh --version 2.0.0 --arch <x86_64|aarch64>`: build deterministic `.tar.gz`, self-extracting `.run` GUI setup wizard, and standalone online wizard.
+- `sh tools/make-release.sh --version 2.1.0 --arch <x86_64|aarch64>`: build deterministic `.tar.gz`, self-extracting `.run` GUI setup wizard, and standalone online wizard.
 
 ### Input script replay format
 
@@ -50,3 +50,7 @@ The `--input-script FILE` flag reads a text event stream, with lines formatted a
 - `pad_axis <player> <axis> <value>`: gamepad axis (`lx`, `ly`, `rx`, `ry`; value range -32768..32767).
 
 
+
+## What's New in v2.1.0 Stable
+
+20-round Local Couch Co-op campaign: D-039 hotplug & live drop-in/drop-out (respecting `--no-coop`), walled-in join snap & bounded combat/KO-guarded regroup, manual P2 melee/ranged combat & ground loot assist (`SA-19`), unified revive (`game_revive_p2`), TB-enforced P2 healing & 25% emergency auto-heal, KO slot release & death pose, shared-keyboard (`RCTRL`/`RSHIFT`/`T`) & P2 pad controls, persistent active-TB keyboard P2 turn ownership, 140 ms P2 input buffer, independent P2 Always Run & idle pose, live HUD leash badge (`Virgil[P2]`/`[RGP]`/`[UNR]`/`[KO]`), live P2 FOW reveal, save/load KO & transient ownership reset, and deterministic pulsing `unreachable` overlay marker.

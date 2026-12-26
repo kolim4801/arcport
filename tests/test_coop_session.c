@@ -67,17 +67,22 @@ static void test_stable_hotplug_p1_drop(void)
 {
     arc_coop_world w = open_world();
     arc_coop_session s;
+    arc_coop_move none = { 0, 0 }, right = { 1, 0 };
     arc_coop_session_init(&s, NULL, 20, 15);
     EXPECT(arc_coop_session_set_companion(&s, 21, 15, &w));
     arc_coop_session_device_added(&s, 1, &w);   /* P1 */
     arc_coop_session_device_added(&s, 2, &w);   /* P2 joins */
     int p2x = s.coop.p2x, p2y = s.coop.p2y;
+    int slot = s.coop.slot;
 
     /* Removing P1's pad frees only P1's slot; P2 keeps its companion (D-039). */
     EXPECT(arc_coop_session_device_removed(&s, 1, &w) == ARC_P1);
     EXPECT(arc_coop_session_p2_active(&s));
-    EXPECT(s.coop.p2 == ARC_COOP_CONTROLLED);
+    EXPECT(s.coop.p2 == ARC_COOP_CONTROLLED && s.coop.slot == slot);
+    EXPECT(arc_pad_roster_player_of(&s.roster, 2) == ARC_P2);
     EXPECT(s.coop.p2x == p2x && s.coop.p2y == p2y);
+    arc_coop_session_tick(&s, none, right, &w);
+    EXPECT(s.coop.p2x == p2x + 1 && s.coop.p2y == p2y);
 
     /* The now-free P1 slot is taken by the next gamepad (no renumber of P2). */
     EXPECT(arc_coop_session_device_added(&s, 3, &w) == ARC_P1);
@@ -116,6 +121,9 @@ static void test_join_far_regroup(void)
     arc_coop_session_device_added(&s, 1, &w);    /* P1 */
     EXPECT(arc_coop_session_device_added(&s, 2, &w) == ARC_P2);
     EXPECT(s.coop.p2 == ARC_COOP_REGROUP);       /* out of range => catch-up */
+    arc_coop_session_tick(&s, none, none, &w);
+    EXPECT(s.coop.p2 == ARC_COOP_REGROUP && s.coop.p2x == 29);
+    EXPECT(s.companion_known && s.companion_x == 29 && s.companion_y == 15);
     for (i = 0; i < 60 && s.coop.p2 != ARC_COOP_CONTROLLED; i++)
         arc_coop_session_tick(&s, none, none, &w);
     EXPECT(s.coop.p2 == ARC_COOP_CONTROLLED);    /* caught up under the leash */
@@ -167,9 +175,14 @@ static void test_reconnect_no_teleport(void)
     arc_coop_session_tick(&s, none, down, &w);   /* companion -> (21,16) */
     arc_coop_session_tick(&s, none, down, &w);   /* companion -> (21,17) */
     EXPECT(s.coop.p2x == 21 && s.coop.p2y == 17);
-    arc_coop_session_device_removed(&s, 2, &w);
-    EXPECT(arc_coop_session_device_added(&s, 2, &w) == ARC_P2);
-    EXPECT(s.coop.p2x == 21 && s.coop.p2y == 17); /* resumes, not P1+offset */
+    EXPECT(s.companion_known && s.companion_x == 21 && s.companion_y == 17);
+    EXPECT(arc_coop_session_device_removed(&s, 2, &w) == ARC_P2);
+    EXPECT(s.coop.p2 == ARC_COOP_SPECTATE);
+    arc_coop_session_tick(&s, none, down, &w);
+    EXPECT(s.companion_known && s.companion_x == 21 && s.companion_y == 17);
+    EXPECT(arc_coop_session_device_added(&s, 3, &w) == ARC_P2);
+    EXPECT(s.coop.p2 == ARC_COOP_CONTROLLED);
+    EXPECT(s.coop.p2x == 21 && s.coop.p2y == 17);
 }
 
 int main(void)

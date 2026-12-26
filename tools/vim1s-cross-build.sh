@@ -16,7 +16,7 @@
 #      binary-size + dependency gate on the stripped arcport ELF,
 #   5. smoke-run the static ELF under qemu-aarch64 (dummy video, --frames).
 #
-# Scratch lives on real disk (default ${TMPDIR:-/tmp}; /tmp is a RAM tmpfs —
+# Scratch lives on real disk (default /var/tmp; /tmp is a RAM tmpfs —
 # never used). Re-runs reuse the SDL prefix and the arcport build dir;
 # --fresh wipes the scratch dir for a clean-room rebuild.
 set -eu
@@ -27,7 +27,7 @@ SDL_VERSION=2.32.10
 SDL_SHA256=5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165
 SDL_URL="https://github.com/libsdl-org/SDL/releases/download/release-${SDL_VERSION}/SDL2-${SDL_VERSION}.tar.gz"
 
-SCRATCH=${TMPDIR:-/tmp}/vim1s-cross
+SCRATCH=/var/tmp/vim1s-cross
 JOBS=$(nproc 2>/dev/null || echo 4)
 SMOKE_FRAMES=120
 FRESH=0
@@ -41,7 +41,7 @@ Usage: $0 [--scratch DIR] [--jobs N] [--fresh] [--smoke-frames N]
   arcport Release build, B-047 size gate, qemu-aarch64 smoke run.
 
   --scratch DIR    scratch dir for tarball/SDL/arcport build (default:
-                   ${TMPDIR:-/tmp}/vim1s-cross; must be real disk, not /tmp)
+                   /var/tmp/vim1s-cross; must be real disk, not /tmp)
   --jobs N         parallel build jobs (default: nproc)
   --fresh          wipe the scratch dir first (full SDL + arcport rebuild)
   --smoke-frames N qemu smoke frames (default: 120; 0 skips the smoke run)
@@ -67,7 +67,7 @@ done
 
 case "$SCRATCH" in
   /tmp|/tmp/*)
-    echo "refusing: --scratch '$SCRATCH' is under /tmp (RAM tmpfs; use real disk, e.g. ${TMPDIR:-/tmp})." >&2
+    echo "refusing: --scratch '$SCRATCH' is under /tmp (RAM tmpfs; use real disk, e.g. /var/tmp)." >&2
     exit 2 ;;
 esac
 case "$JOBS" in ''|*[!0-9]*) echo "error: --jobs must be a positive integer." >&2; exit 2 ;; esac

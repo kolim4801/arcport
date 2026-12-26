@@ -96,6 +96,7 @@ static void game_teleport_and_sync_world(real_map_window_state *st,
     gs->last_p1_ty = p1y;
     gs->last_p2_tx = p2x;
     gs->last_p2_ty = p2y;
+    gs->last_p2_valid = (st->coop || gs->virgil_joined) ? 1u : 0u;
     game_sec_scripts_dispatch(gs);
 
     if (st->vfs_borrowed) {
@@ -2376,6 +2377,12 @@ static int game_load_slot(real_map_window_state *st, int slot_idx)
     gs->pc_unconscious = saved_pc_unconscious;
     hm->pc_unconscious = (int)saved_pc_unconscious;
     hm->show_follower_hud = (st->coop || gs->virgil_joined) ? 1 : 0;
+    gs->p2_buf_dx = 0;
+    gs->p2_buf_dy = 0;
+    gs->p2_buf_ttl_ms = 0u;
+    gs->p2_hp_regen_accum_ms = 0u;
+    gs->p2_human_active = 0u;
+    gs->p2_manual_ticks = 0u;
     if (gs->virgil_joined && !st->coop) {
         if (rms->scene.coop.p2 == ARC_COOP_SPECTATE) {
             rms->scene.draw_markers = 1;
@@ -2384,10 +2391,25 @@ static int game_load_slot(real_map_window_state *st, int slot_idx)
         }
         rms->scene.coop.p2x = p2x;
         rms->scene.coop.p2y = p2y;
-        gs->last_p2_tx = p2x;
-        gs->last_p2_ty = p2y;
     } else if (!gs->virgil_joined && !st->coop) {
         arc_coop_leave(&rms->scene.coop);
+    }
+    if (hm->show_follower_hud) {
+        arc_combat *p2_cb = game_cb(gs);
+        arc_combat_actor *p2 = p2_cb ? arc_combat_get_actor(p2_cb, GAME_CB_P2_ID) : NULL;
+        if (p2) {
+            p2->hp = hm->p2_hp > 0 ? hm->p2_hp : 0;
+            p2->dead = hm->p2_hp <= 0;
+        }
+    }
+    if (hm->show_follower_hud && hm->p2_hp <= 0) {
+        game_trigger_player_oneshot(st, 2u, ARC_ANIM_DEATH, 1u);
+    } else if (gs->p2_oneshot_anim == ARC_ANIM_DEATH) {
+        gs->p2_oneshot_anim = 0u;
+        gs->p2_oneshot_hold = 0u;
+        gs->p2_anim_ms = 0u;
+        rms->p2_anim = ARC_ANIM_IDLE;
+        rms->p2_frame = 0u;
     }
     if (saved_mob_flags) {
         size_t lim = st->rms_vfs.mob_count < saved_mob_flags_n
