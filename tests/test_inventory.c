@@ -208,17 +208,257 @@ static void t_equip(void) {
     arc_inv_world_destroy(w);
 }
 
-/* T-INV-10 — AutoEquip is a documented no-op; manual wield still works. */
-static void t_autoequip_noop(void) {
+static int armor_slot(void *user, const arc_inv_world *w, int32_t slot, int32_t item) {
+    (void)user;
+    return arc_inv_object_type(w, item) == ARC_ITEM_ARMOR &&
+           ((slot == 1 && arc_inv_pro_id(w, item) == 101) ||
+            (slot == 2 && arc_inv_pro_id(w, item) == 102));
+}
+
+static int32_t armor_score(void *user, const arc_inv_world *w, int32_t holder,
+                           int32_t slot, int32_t item) {
+    (void)user; (void)holder; (void)slot;
+    return arc_inv_base_worth(w, item) == 10 ? 50 : 1;
+}
+
+static int32_t priority_score(void *user, const arc_inv_world *w, int32_t holder,
+                              int32_t slot, int32_t item) {
+    (void)user; (void)holder; (void)slot;
+    return arc_inv_base_worth(w, item) == 100 ? INT32_MAX : 1;
+}
+
+static int versatile_slots(void *user, const arc_inv_world *w, int32_t slot, int32_t item) {
+    (void)user; (void)w; (void)item;
+    return slot == 0 || slot == 1;
+}
+
+static int32_t versatile_score(void *user, const arc_inv_world *w, int32_t holder,
+                               int32_t slot, int32_t item) {
+    (void)user; (void)holder;
+    int32_t id = arc_inv_base_worth(w, item);
+    if (id == 1) return slot == 0 ? 10 : 100;
+    if (id == 2) return slot == 0 ? 0 : 50;
+    if (id == 3) return slot == 0 ? 80 : 0;
+    return 0;
+}
+
+static int ring_slots(void *user, const arc_inv_world *w, int32_t slot, int32_t item) {
+    (void)user; (void)w; (void)item;
+    return slot == 1 || slot == 2;
+}
+
+static int augment_slots(void *user, const arc_inv_world *w, int32_t slot, int32_t item) {
+    (void)user; (void)w;
+    return slot == 0 || (slot == 1 && arc_inv_base_worth(w, item) == 100);
+}
+
+/* T-INV-10 — selection, overrides, and manual equipment. */
+static void t_autoequip(void) {
     arc_inv_world *w = arc_inv_world_create();
-    int32_t pc, sw;
+    arc_inv_rules rules;
+    int32_t pc, proto, sw, better, broken, armor, armor2, armor3;
     EXPECT(arc_inv_new(w, ARC_ITEM_GENERIC, 0, &pc) == ARC_INV_OK);
+    EXPECT(arc_inv_new(w, ARC_ITEM_GENERIC, 1, &proto) == ARC_INV_OK);
+    EXPECT(arc_inv_auto_equip(w, -1) == ARC_INV_ERANGE);
+    EXPECT(arc_inv_auto_equip(w, proto) == ARC_INV_ETYPE);
     EXPECT(arc_inv_new(w, ARC_ITEM_WEAPON, 0, &sw) == ARC_INV_OK);
+    EXPECT(arc_inv_new(w, ARC_ITEM_WEAPON, 0, &better) == ARC_INV_OK);
+    EXPECT(arc_inv_new(w, ARC_ITEM_WEAPON, 0, &broken) == ARC_INV_OK);
+    EXPECT(arc_inv_new(w, ARC_ITEM_ARMOR, 0, &armor) == ARC_INV_OK);
+    EXPECT(arc_inv_new(w, ARC_ITEM_ARMOR, 0, &armor2) == ARC_INV_OK);
+    EXPECT(arc_inv_set_base_worth(w, sw, 10) == ARC_INV_OK);
+    EXPECT(arc_inv_set_base_worth(w, better, 100) == ARC_INV_OK);
+    EXPECT(arc_inv_set_base_worth(w, broken, 1000) == ARC_INV_OK);
+    EXPECT(arc_inv_set_flags(w, broken, ARC_IF_BROKEN) == ARC_INV_OK);
+    EXPECT(arc_inv_set_base_worth(w, armor, 10) == ARC_INV_OK);
+    EXPECT(arc_inv_set_base_worth(w, armor2, 20) == ARC_INV_OK);
     EXPECT(arc_inv_insert(w, pc, sw, 0) == ARC_INV_OK);
+    EXPECT(arc_inv_insert(w, pc, better, 1) == ARC_INV_OK);
+    EXPECT(arc_inv_insert(w, pc, broken, 2) == ARC_INV_OK);
+    EXPECT(arc_inv_insert(w, pc, armor, 3) == ARC_INV_OK);
+    EXPECT(arc_inv_insert(w, pc, armor2, 4) == ARC_INV_OK);
     EXPECT(arc_inv_auto_equip(w, pc) == ARC_INV_OK);
-    EXPECT(arc_inv_wielded_in(w, pc, 0) == 0);      /* nothing auto-wielded     */
-    EXPECT(arc_inv_is_wielding(w, pc, sw) == 0);
-    EXPECT(arc_inv_wield(w, pc, sw, 0) == ARC_INV_OK);     /* manual still works */
+    EXPECT(arc_inv_wielded_in(w, pc, 0) == better);
+    EXPECT(arc_inv_wielded_in(w, pc, 1) == armor2);
+    EXPECT(!arc_inv_is_wielding(w, pc, broken));
+    EXPECT(arc_inv_auto_equip(w, pc) == ARC_INV_OK);
+    EXPECT(arc_inv_wielded_in(w, pc, 0) == better && arc_inv_wielded_in(w, pc, 1) == armor2);
+    EXPECT(arc_inv_unwield(w, better, 5) == ARC_INV_OK);
+    EXPECT(arc_inv_wield(w, pc, sw, 0) == ARC_INV_OK);
+    EXPECT(arc_inv_unwield(w, armor2, 6) == ARC_INV_OK);
+    EXPECT(arc_inv_auto_equip_empty(w, pc) == ARC_INV_OK);
+    EXPECT(arc_inv_wielded_in(w, pc, 0) == sw && arc_inv_wielded_in(w, pc, 1) == armor2);
+    EXPECT(arc_inv_auto_equip(w, pc) == ARC_INV_OK);
+    EXPECT(arc_inv_wielded_in(w, pc, 0) == better);
+    EXPECT(arc_inv_parent(w, sw) == pc && arc_inv_location(w, sw) == 5);
+
+    arc_inv_world *rw = arc_inv_world_create();
+    int32_t ring_pc, weak_ring, strong_ring;
+    EXPECT(arc_inv_new(rw, ARC_ITEM_GENERIC, 0, &ring_pc) == ARC_INV_OK);
+    EXPECT(arc_inv_new(rw, ARC_ITEM_GENERIC, 0, &weak_ring) == ARC_INV_OK);
+    EXPECT(arc_inv_new(rw, ARC_ITEM_GENERIC, 0, &strong_ring) == ARC_INV_OK);
+    EXPECT(arc_inv_set_base_worth(rw, weak_ring, 10) == ARC_INV_OK);
+    EXPECT(arc_inv_set_base_worth(rw, strong_ring, 20) == ARC_INV_OK);
+    EXPECT(arc_inv_insert(rw, ring_pc, weak_ring, 0) == ARC_INV_OK);
+    EXPECT(arc_inv_insert(rw, ring_pc, strong_ring, 1) == ARC_INV_OK);
+    rules = (arc_inv_rules){ .slot_accepts_item = ring_slots };
+    arc_inv_world_set_rules(rw, &rules);
+    EXPECT(arc_inv_wield(rw, ring_pc, weak_ring, 1) == ARC_INV_OK);
+    EXPECT(arc_inv_wield(rw, ring_pc, strong_ring, 2) == ARC_INV_OK);
+    EXPECT(arc_inv_auto_equip(rw, ring_pc) == ARC_INV_OK);
+    EXPECT(arc_inv_wielded_in(rw, ring_pc, 1) == strong_ring);
+    EXPECT(arc_inv_wielded_in(rw, ring_pc, 2) == weak_ring);
+    arc_inv_world_destroy(rw);
+
+    arc_inv_world *aw = arc_inv_world_create();
+    int32_t apc, item_x, item_y;
+    EXPECT(arc_inv_new(aw, ARC_ITEM_GENERIC, 0, &apc) == ARC_INV_OK);
+    EXPECT(arc_inv_new(aw, ARC_ITEM_GENERIC, 0, &item_x) == ARC_INV_OK);
+    EXPECT(arc_inv_new(aw, ARC_ITEM_GENERIC, 0, &item_y) == ARC_INV_OK);
+    EXPECT(arc_inv_set_base_worth(aw, item_x, 100) == ARC_INV_OK);
+    EXPECT(arc_inv_set_base_worth(aw, item_y, 50) == ARC_INV_OK);
+    EXPECT(arc_inv_insert(aw, apc, item_x, 0) == ARC_INV_OK);
+    EXPECT(arc_inv_insert(aw, apc, item_y, 1) == ARC_INV_OK);
+    rules = (arc_inv_rules){ .slot_accepts_item = augment_slots };
+    arc_inv_world_set_rules(aw, &rules);
+    EXPECT(arc_inv_auto_equip(aw, apc) == ARC_INV_OK);
+    EXPECT(arc_inv_wielded_in(aw, apc, 0) == item_y);
+    EXPECT(arc_inv_wielded_in(aw, apc, 1) == item_x);
+    EXPECT(arc_inv_auto_equip(aw, apc) == ARC_INV_OK);
+    EXPECT(arc_inv_wielded_in(aw, apc, 0) == item_y);
+    EXPECT(arc_inv_wielded_in(aw, apc, 1) == item_x);
+    arc_inv_world_destroy(aw);
+
+    static const char mes[] = "// comment {9}{999}\n{1}{101} // one token\n"
+        "{2}{102 7}\n{3}{102 3}\n{bad}{103}\n{4}{oops}\n{5}{104 x}\n";
+    arc_inv_autoequip_table table;
+    EXPECT(arc_inv_autoequip_parse_mes(mes, sizeof mes - 1, &table) == ARC_INV_OK);
+    EXPECT(table.count == 3);
+    EXPECT(arc_inv_autoequip_rank(&table, 101) == 1);
+    EXPECT(arc_inv_autoequip_rank(&table, 102) == 7);
+    EXPECT(arc_inv_autoequip_rank(&table, 104) == 0);
+    EXPECT(arc_inv_set_pro_id(w, sw, 102) == ARC_INV_OK);
+    EXPECT(arc_inv_set_pro_id(w, better, 101) == ARC_INV_OK);
+    rules = (arc_inv_rules){ .autoequip_rules = &table,
+                             .auto_equip_score = priority_score };
+    arc_inv_world_set_rules(w, &rules);
+    EXPECT(arc_inv_auto_equip(w, pc) == ARC_INV_OK);
+    EXPECT(arc_inv_wielded_in(w, pc, 0) == sw);
+    arc_inv_world_set_rules(w, NULL);
+    arc_inv_autoequip_free(&table);
+    EXPECT(table.entries == NULL && table.count == 0 && table.cap == 0);
+    EXPECT(arc_inv_autoequip_rank(&table, 102) == 0);
+
+    EXPECT(arc_inv_set_pro_id(w, armor, 101) == ARC_INV_OK);
+    EXPECT(arc_inv_set_pro_id(w, armor2, 102) == ARC_INV_OK);
+    EXPECT(arc_inv_new(w, ARC_ITEM_ARMOR, 0, &armor3) == ARC_INV_OK);
+    EXPECT(arc_inv_set_pro_id(w, armor3, 101) == ARC_INV_OK);
+    EXPECT(arc_inv_set_base_worth(w, armor3, 200) == ARC_INV_OK);
+    EXPECT(arc_inv_insert(w, pc, armor3, 8) == ARC_INV_OK);
+    rules = (arc_inv_rules){ .slot_accepts_item = armor_slot, .auto_equip_score = armor_score };
+    arc_inv_world_set_rules(w, &rules);
+    EXPECT(arc_inv_unwield(w, armor2, 6) == ARC_INV_OK);
+    EXPECT(arc_inv_auto_equip(w, pc) == ARC_INV_OK);
+    EXPECT(arc_inv_wielded_in(w, pc, 1) == armor);
+    EXPECT(arc_inv_wielded_in(w, pc, 2) == armor2);
+    EXPECT(arc_inv_unwield(w, armor, 7) == ARC_INV_OK);
+    EXPECT(arc_inv_wield(w, pc, armor, 1) == ARC_INV_OK);
+    EXPECT(arc_inv_set_flags(w, armor, ARC_IF_BROKEN) == ARC_INV_OK);
+    EXPECT(arc_inv_set_flags(w, armor3, ARC_IF_BROKEN) == ARC_INV_OK);
+    EXPECT(arc_inv_auto_equip(w, pc) == ARC_INV_OK);
+    EXPECT(arc_inv_wielded_in(w, pc, 1) == 0);
+    arc_inv_world_destroy(w);
+}
+
+static void t_autoequip_versatile_reallocation(void) {
+    arc_inv_world *w = arc_inv_world_create();
+    arc_inv_rules rules = { .slot_accepts_item = versatile_slots,
+                            .auto_equip_score = versatile_score };
+    int32_t pc, a, b, c;
+    EXPECT(arc_inv_new(w, ARC_ITEM_GENERIC, 0, &pc) == ARC_INV_OK);
+    EXPECT(arc_inv_new(w, ARC_ITEM_WEAPON, 0, &a) == ARC_INV_OK);
+    EXPECT(arc_inv_new(w, ARC_ITEM_WEAPON, 0, &b) == ARC_INV_OK);
+    EXPECT(arc_inv_new(w, ARC_ITEM_WEAPON, 0, &c) == ARC_INV_OK);
+    EXPECT(arc_inv_set_base_worth(w, a, 1) == ARC_INV_OK);
+    EXPECT(arc_inv_set_base_worth(w, b, 2) == ARC_INV_OK);
+    EXPECT(arc_inv_set_base_worth(w, c, 3) == ARC_INV_OK);
+    EXPECT(arc_inv_insert(w, pc, a, 0) == ARC_INV_OK);
+    EXPECT(arc_inv_insert(w, pc, b, 1) == ARC_INV_OK);
+    EXPECT(arc_inv_insert(w, pc, c, 2) == ARC_INV_OK);
+    arc_inv_world_set_rules(w, &rules);
+    EXPECT(arc_inv_wield(w, pc, a, 0) == ARC_INV_OK);
+    EXPECT(arc_inv_wield(w, pc, b, 1) == ARC_INV_OK);
+    EXPECT(arc_inv_auto_equip(w, pc) == ARC_INV_OK);
+    EXPECT(arc_inv_wielded_in(w, pc, 0) == c);
+    EXPECT(arc_inv_wielded_in(w, pc, 1) == a);
+    EXPECT(!arc_inv_is_wielding(w, pc, b));
+    EXPECT(arc_inv_location(w, b) >= 0);
+    arc_inv_world_destroy(w);
+}
+
+static void t_autoequip_int32_max_displacement(void) {
+    arc_inv_world *w = arc_inv_world_create();
+    int32_t pc, loose0, loose_max, broken;
+    EXPECT(arc_inv_new(w, ARC_ITEM_GENERIC, 0, &pc) == ARC_INV_OK);
+    EXPECT(arc_inv_new(w, ARC_ITEM_GENERIC, 0, &loose0) == ARC_INV_OK);
+    EXPECT(arc_inv_new(w, ARC_ITEM_GENERIC, 0, &loose_max) == ARC_INV_OK);
+    EXPECT(arc_inv_new(w, ARC_ITEM_WEAPON, 0, &broken) == ARC_INV_OK);
+    EXPECT(arc_inv_set_flags(w, broken, ARC_IF_BROKEN) == ARC_INV_OK);
+    EXPECT(arc_inv_insert(w, pc, loose0, 0) == ARC_INV_OK);
+    EXPECT(arc_inv_insert(w, pc, loose_max, INT32_MAX) == ARC_INV_OK);
+    EXPECT(arc_inv_insert(w, pc, broken, 1) == ARC_INV_OK);
+    EXPECT(arc_inv_wield(w, pc, broken, 0) == ARC_INV_OK);
+    EXPECT(arc_inv_auto_equip(w, pc) == ARC_INV_OK);
+    EXPECT(arc_inv_wielded_in(w, pc, 0) == 0);
+    EXPECT(arc_inv_location(w, broken) >= 0);
+    EXPECT(arc_inv_location(w, broken) != 0 && arc_inv_location(w, broken) != INT32_MAX);
+    arc_inv_world_destroy(w);
+}
+
+static void t_encumbrance_tiers(void) {
+    arc_inv_world *w = arc_inv_world_create();
+    arc_inv_rules rules = { .carry_capacity = tiny_capacity };
+    arc_inv_world_set_rules(w, &rules);
+    int32_t pc, stack;
+    EXPECT(arc_inv_new(w, ARC_ITEM_GENERIC, 0, &pc) == ARC_INV_OK);
+    EXPECT(arc_inv_new(w, ARC_ITEM_AMMO, 0, &stack) == ARC_INV_OK);
+    EXPECT(arc_inv_insert(w, pc, stack, 0) == ARC_INV_OK);
+    EXPECT(arc_inv_set_strength(w, pc, 100) == ARC_INV_OK);
+    EXPECT(arc_inv_carry_capacity(w, pc) == 100);
+    static const struct { int32_t weight, quantity; int tier; } cases[] = {
+        { 0, 1, ARC_INV_ENC_NONE }, { 25, 2, ARC_INV_ENC_NONE },
+        { 51, 1, ARC_INV_ENC_LIGHT }, { 25, 3, ARC_INV_ENC_LIGHT },
+        { 76, 1, ARC_INV_ENC_MEDIUM }, { 25, 4, ARC_INV_ENC_MEDIUM },
+        { 101, 1, ARC_INV_ENC_HEAVY }
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        EXPECT(arc_inv_set_weight(w, stack, cases[i].weight) == ARC_INV_OK);
+        EXPECT(arc_inv_set_quantity(w, stack, cases[i].quantity) == ARC_INV_OK);
+        EXPECT(arc_inv_carried_weight(w, pc) == cases[i].weight * cases[i].quantity);
+        int tier = arc_inv_encumbrance_tier(w, pc);
+        EXPECT(tier == cases[i].tier);
+        EXPECT((tier == ARC_INV_ENC_HEAVY) == (arc_inv_encumbered(w, pc) == 1));
+    }
+    for (int32_t strength = 0; strength >= -1; strength--) {
+        EXPECT(arc_inv_set_strength(w, pc, strength) == ARC_INV_OK);
+        EXPECT(arc_inv_carry_capacity(w, pc) == strength);
+        EXPECT(arc_inv_encumbrance_tier(w, pc) == ARC_INV_ENC_HEAVY);
+        EXPECT(arc_inv_encumbered(w, pc) == 1);
+        EXPECT(arc_inv_set_weight(w, stack, 0) == ARC_INV_OK);
+        EXPECT(arc_inv_encumbrance_tier(w, pc) ==
+               (strength < 0 ? ARC_INV_ENC_HEAVY : ARC_INV_ENC_NONE));
+        EXPECT(arc_inv_encumbered(w, pc) == (strength < 0));
+        EXPECT(arc_inv_set_weight(w, stack, 101) == ARC_INV_OK);
+    }
+    EXPECT(arc_inv_set_strength(w, pc, INT32_MAX) == ARC_INV_OK);
+    EXPECT(arc_inv_carry_capacity(w, pc) == INT32_MAX);
+    EXPECT(arc_inv_set_weight(w, stack, INT32_MAX) == ARC_INV_OK);
+    EXPECT(arc_inv_encumbrance_tier(w, pc) == ARC_INV_ENC_MEDIUM);
+    EXPECT(arc_inv_encumbered(w, pc) == 0);
+    EXPECT(arc_inv_set_quantity(w, stack, 2) == ARC_INV_OK);
+    EXPECT(arc_inv_carried_weight(w, pc) == INT32_MAX);
+    EXPECT(arc_inv_encumbrance_tier(w, pc) == ARC_INV_ENC_HEAVY);
+    EXPECT(arc_inv_encumbered(w, pc) == 1);
     arc_inv_world_destroy(w);
 }
 
@@ -230,6 +470,7 @@ static void t_roundtrip(void) {
     EXPECT(arc_inv_adjust_gold(w, pc, 1234, NULL) == ARC_INV_OK);
     EXPECT(arc_inv_new(w, ARC_ITEM_WEAPON, 0, &sw) == ARC_INV_OK);
     EXPECT(arc_inv_set_weight(w, sw, 10) == ARC_INV_OK);
+    EXPECT(arc_inv_set_durability(w, sw, 0, 50) == ARC_INV_OK);
     const uint8_t uap[] = { 0x11, 0x22, 0x33 };
     EXPECT(arc_inv_set_raw(w, sw, uap, sizeof uap) == ARC_INV_OK);
     EXPECT(arc_inv_new(w, ARC_ITEM_AMMO, 0, &arrows) == ARC_INV_OK);
@@ -248,6 +489,11 @@ static void t_roundtrip(void) {
     int32_t c1 = arc_inv_collection_at(w2, pc2, 1);
     EXPECT(arc_inv_object_type(w2, c0) == ARC_ITEM_WEAPON);
     EXPECT(arc_inv_weight(w2, c0) == 10);
+    int32_t dur_cur = -1, dur_max = -1;
+    EXPECT(arc_inv_durability(w2, c0, &dur_cur, &dur_max) == 1);
+    EXPECT(dur_cur == 0 && dur_max == 50);
+    EXPECT(arc_inv_auto_equip(w2, pc2) == ARC_INV_OK);
+    EXPECT(arc_inv_wielded_in(w2, pc2, 0) == 0);
     size_t rl = 0; const uint8_t *r = arc_inv_raw(w2, c0, &rl);
     EXPECT(rl == sizeof uap && r && memcmp(r, uap, rl) == 0);  /* unknown kept  */
     EXPECT(arc_inv_object_type(w2, c1) == ARC_ITEM_AMMO);
@@ -730,9 +976,12 @@ int main(void) {
     t_gold();
     t_stacking();
     t_weight();
+    t_encumbrance_tiers();
     t_arcanum_capacity();
     t_equip();
-    t_autoequip_noop();
+    t_autoequip();
+    t_autoequip_versatile_reallocation();
+    t_autoequip_int32_max_displacement();
     t_roundtrip();
     t_error_paths();
     t_stack_split_merge_regression();

@@ -12,6 +12,18 @@
 #include "fmt/fmt.h"
 #include "input/event.h"
 
+static int hud_arcanum_capacity(int st_val)
+{
+    static const int cap[20] = {
+        100, 200, 300, 400, 500, 650, 800, 1000, 1200, 1500,
+        1800, 2200, 2600, 3100, 3600, 4200, 4800, 5600, 6400, 8000
+    };
+    if (st_val <= 0) return 0;
+    if (st_val <= 20) return cap[st_val - 1];
+    int64_t value = 8000 + ((int64_t)st_val - 20) * 800;
+    return value > INT32_MAX ? INT32_MAX : (int)value;
+}
+
 /* Default provisional anchored-rect element table citing B-073. */
 const arc_ui_elem_def arc_ui_hud_default_elems[7] = {
     { ARC_HUD_ELEM_BAR,             ARC_UI_ANCHOR_BOTTOM,        0, 0, 800, 80,   5, ARC_UI_PRESET_FULL,    ARC_UI_ROLE_HUD },
@@ -1886,7 +1898,7 @@ void arc_ui_hud_render_char_editor(arc_ui_hud *hud, arc_surface *surf,
     int dx_val = st[2];
     int be_val = st[3];
     int ch_val = st[7];
-    int mwt_v  = (model && model->pc_max_wt > 0) ? model->pc_max_wt : (st_val * 500);
+    int mwt_v  = (model && model->pc_max_wt > 0) ? model->pc_max_wt : hud_arcanum_capacity(st_val);
     int dmg_b  = (st_val >= 10) ? ((st_val - 10) / 2) : -((11 - st_val) / 2);
     int ac_adj = (dx_val - 10) + ((model && model->pc_ac > 0) ? model->pc_ac : 0);
     int spd_v  = (model && model->pc_speed > 0) ? model->pc_speed : dx_val;

@@ -39,6 +39,7 @@ enum {
     ARC_INV_ETYPE     = -5,  /* type illegal for the operation (slot / stack)  */
     ARC_INV_ESTATE    = -6,  /* illegal state (slot occupied, gold too low...) */
     ARC_INV_ENOTFOUND = -7,  /* holder does not contain the item               */
+    ARC_INV_ECORRUPT  = -8,  /* malformed persisted data                         */
 };
 const char *arc_inv_strerror(int code);   /* short static string, never NULL   */
 
@@ -78,6 +79,29 @@ enum {
 static inline int     arc_inv_loc_is_equip(int32_t loc) { return loc < 0; }
 static inline int32_t arc_inv_loc_slot(int32_t loc)     { return -(loc + 1); }
 
+typedef struct arc_inv_world arc_inv_world;
+
+typedef struct arc_inv_autoequip_entry {
+    int32_t key;
+    int32_t proto_id;
+    int32_t priority;
+} arc_inv_autoequip_entry;
+
+typedef struct arc_inv_autoequip_table {
+    arc_inv_autoequip_entry *entries;
+    size_t count;
+    size_t cap;
+} arc_inv_autoequip_table;
+
+/* Parse numeric MES rows into a fresh output table. Lines with one or more
+ * valid {key}{proto [priority]} pairs are parsed; malformed lines are skipped
+ * atomically. Free it before reuse. */
+int arc_inv_autoequip_parse_mes(const char *text, size_t len,
+                               arc_inv_autoequip_table *out);
+void arc_inv_autoequip_free(arc_inv_autoequip_table *tbl);
+int32_t arc_inv_autoequip_rank(const arc_inv_autoequip_table *tbl,
+                              int32_t pro_id);
+
 /* ---------------------------------------------------------------------------
  * Provisional rules (the config/hook surface). Every pointer is OPTIONAL: a
  * NULL hook selects the documented default below. Pass NULL for the whole
@@ -115,6 +139,21 @@ typedef struct arc_inv_rules {
     /* INV-EQUIP (§7): number of single-occupancy equip slots (<= 0 -> the
      * default ARC_INV_EQUIP_SLOTS). The real slot enumeration is UNVERIFIED. */
     int32_t equip_slots;
+
+    /* Item-specific legality predicate depending only on (slot, item)
+     * properties (independent of holder or other equipped slots). Overrides
+     * the type-only slot_accepts hook. */
+    int (*slot_accepts_item)(void *user, const arc_inv_world *w,
+                             int32_t slot, int32_t item);
+    /* Positive scores are eligible. Multi-slot auto-equip maximizes equipped
+     * slot count, then total Rules/AutoEquip priority, then total score (or
+     * worth); breaking ties by higher `(m - r)`-weighted earlier-slot
+     * rank/score, then keeping currently equipped items. */
+    int32_t (*auto_equip_score)(void *user, const arc_inv_world *w,
+                                int32_t holder, int32_t slot, int32_t item);
+    /* Optional borrowed Rules/AutoEquip table. Its priority sum is the second
+     * multi-slot objective, after equipped slot count and before score/worth. */
+    const arc_inv_autoequip_table *autoequip_rules;
 } arc_inv_rules;
 
 /* PROVISIONAL constants — every one is UNVERIFIED pending B-078 (§17). They are
@@ -123,6 +162,7 @@ typedef struct arc_inv_rules {
 #define ARC_INV_STACK_CAP        32767  /* INV-STACK: placeholder stack cap     */
 #define ARC_INV_WEIGHT_PER_STR   10     /* INV-WEIGHT: placeholder capacity/STR  */
 #define ARC_INV_EQUIP_SLOTS      12     /* INV-EQUIP: placeholder slot count     */
+#define ARC_INV_MAX_EQUIP_SLOTS  256    /* bound configurable equip slots        */
 #define ARC_INV_MAX_PROTO_DEPTH  16     /* bound the prototype inheritance chain */
 
 /* Default rule implementations (used when a hook is NULL). Exposed so tests and
@@ -141,8 +181,6 @@ int32_t arc_inv_arcanum_capacity(void *user, int32_t holder_strength);
  * (0 = none/null, matching the SA-06 host handle convention). Collections hold
  * child handles, so they survive internal reallocation.
  * ------------------------------------------------------------------------- */
-typedef struct arc_inv_world arc_inv_world;
-
 arc_inv_world *arc_inv_world_create(void);
 void           arc_inv_world_destroy(arc_inv_world *w);
 /* Point the world at a rules config (copied by value; hooks may be NULL).
@@ -246,6 +284,8 @@ int arc_inv_is_stackable(const arc_inv_world *w, int32_t h);
 /* Set the stack quantity. Non-stackable types reject quantity != 1 (ETYPE);
  * stackables clamp to [1, stack_cap] and reject <= 0 / overflow. */
 int arc_inv_set_quantity(arc_inv_world *w, int32_t h, int32_t quantity);
+int arc_inv_set_durability(arc_inv_world *w, int32_t h, int32_t cur, int32_t max);
+int arc_inv_durability(const arc_inv_world *w, int32_t h, int32_t *out_cur, int32_t *out_max);
 /* Split `amount` off a stack into a NEW free object (same type/proto/fields),
  * leaving the original with quantity-amount. `amount` in [1, quantity-1].
  * Writes the new object's handle to *out_new. */
@@ -259,7 +299,15 @@ int arc_inv_stack_merge(arc_inv_world *w, int32_t dst, int32_t src);
 /* --- weight & encumbrance (§6). carried = Sum(weight * quantity) over the
  * collection (equipped items included — INV-WEIGHT). Cached on the holder and
  * recomputed only when the inventory changes (§13). ------------------------ */
+enum {
+    ARC_INV_ENC_NONE = 0,
+    ARC_INV_ENC_LIGHT = 1,
+    ARC_INV_ENC_MEDIUM = 2,
+    ARC_INV_ENC_HEAVY = 3,
+};
 int32_t arc_inv_carried_weight(arc_inv_world *w, int32_t holder);
+int32_t arc_inv_carry_capacity(const arc_inv_world *w, int32_t holder);
+int     arc_inv_encumbrance_tier(arc_inv_world *w, int32_t holder);
 int     arc_inv_encumbered(arc_inv_world *w, int32_t holder);
 
 /* --- equip / wield slots (§7). "Wielded" is a `location` value (INV-EQUIP). - */
@@ -274,10 +322,13 @@ int     arc_inv_unwield(arc_inv_world *w, int32_t item, int32_t cell);
 int     arc_inv_is_wielding(const arc_inv_world *w, int32_t holder, int32_t item);
 int32_t arc_inv_wielded_in(const arc_inv_world *w, int32_t holder, int32_t slot);
 
-/* AutoEquip (§7.2): a DOCUMENTED NO-OP until INV-AUTOEQUIP is pinned (B-078).
- * It never mutates equip slots and never guesses a "best item" metric (§16
- * T-INV-10). Returns ARC_INV_OK (manual wield still works). */
+/* AutoEquip (§7.2): maximize equipped slot count, then total AutoEquip
+ * priority, then total auto_equip_score (or worth), breaking ties by higher
+ * `(m - r)`-weighted earlier-slot rank/score, then keeping currently equipped
+ * items. The empty variant fills only vacant slots. `equip_slots >
+ * ARC_INV_MAX_EQUIP_SLOTS` returns ARC_INV_ERANGE. */
 int arc_inv_auto_equip(arc_inv_world *w, int32_t holder);
+int arc_inv_auto_equip_empty(arc_inv_world *w, int32_t holder);
 
 /* --- TransferItem (SAT 41, §8.1): move an object between collections, flip its
  * parent, set its new location. A single-item primitive; barter pairs it with
