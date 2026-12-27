@@ -123,6 +123,8 @@ enum {
 
 typedef struct real_map_window_state real_map_window_state; /* fwd: full def below */
 
+#define GAME_INV_CAP 12
+
 typedef struct {
     uint32_t uid;
     int32_t  pro_id;
@@ -132,6 +134,7 @@ typedef struct {
     char     name[64];
     uint8_t  active;
 } game_ground_drop;
+
 
 #define ARC_GAME_MAX_VFX 48
 
@@ -203,6 +206,11 @@ typedef struct {
     uint32_t          splash_ticks;
     arc_bik          *splash_bik;
     uint32_t          splash_bik_frame;
+    uint32_t          splash_bik_rendered_frame;
+    int               splash_bik_rendered_any;
+    uint32_t          splash_bik_failed_frame;
+    int               splash_bik_failed_any;
+    int               splash_bik_index;
     /* ARC-25: Bink Audio stream wired as a mixer voice during splash
      * playback; its output-frame clock is the audio-master source for the
      * AV-sync frame advance. Pure fmt types (stays outside the SDL gate;
@@ -322,10 +330,13 @@ typedef struct {
     uint64_t          curses_mask;
     uint32_t          virgil_mob_aid;
 #define ARC_GAME_MAX_MOBS 4096
+#define GAME_CB_MOB_BASE  0x40000000u
+#define GAME_DLG_MOB_BASE 0x60000000u
 #define ARC_GAME_MAX_GROUND_DROPS 32
 
     uint8_t           mob_looted[ARC_GAME_MAX_MOBS];
     int8_t            mob_hp[ARC_GAME_MAX_MOBS];
+    int8_t            mob_max_hp[ARC_GAME_MAX_MOBS];
     /* ARC-03 (audit #3): every engaged mob is a registered arc_combat actor
      * (0 = not engaged yet); cb_sim_ms drives the deterministic RT cadence. */
     uint32_t          cb_mob_actor[ARC_GAME_MAX_MOBS];
@@ -477,6 +488,8 @@ typedef struct {
      * arc_inv_world (one holder per surface: PC pack / open loot / vendor
      * pool). The name buffers above are derived display views only. */
     arc_inv_world   *invw;
+    arc_inv_autoequip_table autoequip_rules;
+    arc_inv_rules    inv_rules;
     int32_t          inv_pc_h, inv_loot_h, inv_bar_h;
     /* ARC-01 review P1: script object id that owns the open
      * holder (0 = unmapped, so transfers from it fail closed). */
@@ -495,6 +508,7 @@ typedef struct {
     uint32_t         eq_weapon_hp_uid;
     int32_t          eq_weapon_hp;
     int32_t          eq_weapon_max_hp;
+    int64_t          pc_cur_wt_i64;
     uint8_t          p1_called_shot;
     uint8_t          p1_prowling;
     uint8_t          overload_step_accum;
@@ -557,6 +571,8 @@ typedef struct {
     arc_ui_hud_model     *hm_ref;
     const arc_ui_hud     *hud_ref;
     char              save_dir[512];
+    arc_savestate orig_save_base;
+    int has_orig_save_base;
     arc_savestate_gsi slot_cards[5];
     int               slot_occupied[5];
     char              pc_name_buf[64];
@@ -985,7 +1001,6 @@ static void game_dsl_quest_set(void *user, int32_t a, int32_t b)
                                 a, b, ARC_QUEST_ORIGIN_P1);
 }
 
-#define GAME_INV_CAP 12
 static uint32_t game_item_spawn(arc_game_session *gs, int surface, int32_t pro_id);
 static void game_inv_view_add(arc_game_session *gs, arc_ui_hud_model *hm,
                               const char *name, uint32_t uid);
@@ -1790,7 +1805,23 @@ static void expand_dlg_macros(const arc_game_session *gs, const arc_ui_hud_model
 #define GAME_PRO_GROUND_BASE  (-501)   /* map ground items                       */
 #define GAME_LOOT_CAP         6
 
-static const arc_inv_rules k_inv_rules = { .carry_capacity = arc_inv_arcanum_capacity };
+static int game_inv_slot_accepts_item(void *user, const arc_inv_world *w,
+                                      int32_t slot, int32_t item);
+static int32_t game_inv_auto_equip_score(void *user, const arc_inv_world *w,
+                                         int32_t holder, int32_t slot, int32_t item);
+
+static void game_inv_apply_rules(arc_game_session *gs)
+{
+    gs->inv_rules = (arc_inv_rules){
+        .user = gs,
+        .carry_capacity = arc_inv_arcanum_capacity,
+        .equip_slots = 9,
+        .slot_accepts_item = game_inv_slot_accepts_item,
+        .auto_equip_score = game_inv_auto_equip_score,
+        .autoequip_rules = &gs->autoequip_rules
+    };
+    arc_inv_world_set_rules(gs->invw, &gs->inv_rules);
+}
 
 static int game_items_world_init(arc_game_session *gs)
 {
@@ -1802,7 +1833,7 @@ static int game_items_world_init(arc_game_session *gs)
         gs->inv_pro_n = 0;
         gs->inv_pro_cap = 0;
         if (!gs->invw) return 0;
-        arc_inv_world_set_rules(gs->invw, &k_inv_rules);
+        game_inv_apply_rules(gs);
         /* ARC-10 (audit #4 part 2): one-time fresh-session bootstrap —
          * learn the base discipline manuals exactly once, when the item
          * world is first created. A save load restores its own bitmap
@@ -1940,6 +1971,71 @@ static int game_resolve_gameplay_fields(const arc_game_session *gs,
     return arc_main_resolve_item_gameplay(gs ? gs->protos_ref : NULL, pro_id, out);
 }
 
+static uint32_t game_inv_item_type_from_obj(uint32_t obj_type)
+{
+    switch (obj_type) {
+    case ARC_OBJ_TYPE_WEAPON:    return ARC_ITEM_WEAPON;
+    case ARC_OBJ_TYPE_ARMOR:     return ARC_ITEM_ARMOR;
+    case ARC_OBJ_TYPE_AMMO:      return ARC_ITEM_AMMO;
+    case ARC_OBJ_TYPE_FOOD:      return ARC_ITEM_FOOD;
+    case ARC_OBJ_TYPE_SCROLL:    return ARC_ITEM_SCROLL;
+    case ARC_OBJ_TYPE_KEY:       return ARC_ITEM_KEY;
+    case ARC_OBJ_TYPE_KEY_RING:  return ARC_ITEM_KEYRING;
+    case ARC_OBJ_TYPE_WRITTEN:   return ARC_ITEM_WRITTEN;
+    case ARC_OBJ_TYPE_CONTAINER: return ARC_ITEM_CONTAINER;
+    case ARC_OBJ_TYPE_GOLD:      return ARC_ITEM_GOLD;
+    default:                    return ARC_ITEM_GENERIC;
+    }
+}
+
+static int game_inv_slot_accepts_item(void *user, const arc_inv_world *w,
+                                      int32_t slot, int32_t item)
+{
+    static const uint8_t coverage[9] = { 0, 0, 4, 5, 5, 2, 3, 1, 6 };
+    if (slot < 0 || slot >= 9) return 0;
+    arc_map_gameplay_fields gf;
+    if (game_resolve_gameplay_fields(user, arc_inv_pro_id(w, item), &gf) != ARC_FMT_OK) {
+        int32_t pro_id = arc_inv_pro_id(w, item);
+        if (pro_id == GAME_PRO_START_BASE - 3 || pro_id == GAME_PRO_START_BASE - 4) return slot == 0;
+        if (pro_id == GAME_PRO_START_BASE - 6) return slot == 1;
+        if (pro_id == GAME_PRO_START_BASE - 7) return slot == 2;
+        return arc_inv_default_slot_accepts(user, slot, arc_inv_object_type(w, item));
+    }
+    if (slot == 0) return gf.object_type == ARC_OBJ_TYPE_WEAPON;
+    if (gf.object_type != ARC_OBJ_TYPE_ARMOR) return 0;
+    uint32_t cov = (gf.item_inv_aid >> 14) & 7u;
+    return cov == coverage[slot] || (slot == 1 && cov == 7u);
+}
+
+static int32_t game_inv_auto_equip_score(void *user, const arc_inv_world *w,
+                                         int32_t holder, int32_t slot, int32_t item)
+{
+    const arc_game_session *gs = user;
+    int32_t pro_id = arc_inv_pro_id(w, item);
+    uint32_t uid = arc_inv_uid(w, item);
+    arc_map_gameplay_fields gf;
+    int32_t dcur = 0, dmax = 0;
+    if (arc_inv_durability(w, item, &dcur, &dmax) && dmax > 0 && dcur <= 0) return 0;
+    if ((arc_inv_flags(w, item) & ARC_IF_BROKEN) ||
+        (holder == gs->inv_pc_h && uid == gs->eq_weapon_hp_uid &&
+         gs->eq_weapon_max_hp > 0 && gs->eq_weapon_hp <= 0) ||
+        !game_inv_slot_accepts_item(user, w, slot, item))
+        return 0;
+    if (game_resolve_gameplay_fields(gs, pro_id, &gf) != ARC_FMT_OK) {
+        int64_t fallback = (int64_t)(arc_inv_base_worth(w, item) > 0 ? arc_inv_base_worth(w, item) : 0) + 1;
+        if (fallback < 1) fallback = 1;
+        return fallback > INT32_MAX ? INT32_MAX : (int32_t)fallback;
+    }
+
+    int64_t score = (gf.has_worth && gf.item_worth > 0 ? (int64_t)gf.item_worth : 0) + 1;
+    if (gf.object_type == ARC_OBJ_TYPE_WEAPON)
+        score += (int64_t)arc_map_weapon_mid_damage(&gf) * 10;
+    else if (gf.object_type == ARC_OBJ_TYPE_ARMOR && gf.has_armor_stats)
+        score += (int64_t)gf.armor_ac_adj * 10 + (int64_t)gf.armor_dr_adj * 4;
+    if (score < 1) score = 1;
+    return score > INT32_MAX ? INT32_MAX : (int32_t)score;
+}
+
 /* Spawn an item instance owned by the `surface` holder with the .pro
  * foundation `pro_id`; returns its u32 instance uid. 0 is a HARD FAILURE
  * (world/holder unavailable): callers must treat it as "no item exists" and
@@ -1957,11 +2053,10 @@ static uint32_t game_item_spawn(arc_game_session *gs, int surface, int32_t pro_i
     int32_t proto = game_item_proto(gs, pro_id);
     if (!proto) return 0;
     arc_map_gameplay_fields agf;
-    memset(&agf, 0, sizeof agf);
-    int is_ammo = (game_resolve_gameplay_fields(gs, pro_id, &agf) == ARC_FMT_OK &&
-                   agf.object_type == ARC_OBJ_TYPE_AMMO);
+    int pro_ok = game_resolve_gameplay_fields(gs, pro_id, &agf) == ARC_FMT_OK;
+    uint32_t type = pro_ok ? game_inv_item_type_from_obj(agf.object_type) : ARC_ITEM_GENERIC;
     int32_t h = 0;
-    if (arc_inv_new(gs->invw, is_ammo ? ARC_ITEM_AMMO : ARC_ITEM_GENERIC, 0, &h) != ARC_INV_OK) return 0;
+    if (arc_inv_new(gs->invw, type, 0, &h) != ARC_INV_OK) return 0;
     if (proto && arc_inv_set_proto(gs->invw, h, proto) != ARC_INV_OK) {
         arc_inv_destroy(gs->invw, h);
         return 0;
@@ -1975,12 +2070,16 @@ static uint32_t game_item_spawn(arc_game_session *gs, int surface, int32_t pro_i
         arc_inv_destroy(gs->invw, h);
         return 0;
     }
+    if (pro_ok && agf.has_weight)
+        arc_inv_set_weight(gs->invw, h, agf.item_weight);
+    if (pro_ok && agf.has_worth && agf.item_worth > 0)
+        arc_inv_set_base_worth(gs->invw, h, agf.item_worth);
     int32_t cell = (int32_t)arc_inv_collection_count(gs->invw, holder);
     if (arc_inv_insert(gs->invw, holder, h, cell) != ARC_INV_OK) {
         arc_inv_destroy(gs->invw, h);
         return 0;
     }
-    if (is_ammo) {
+    if (type == ARC_ITEM_AMMO) {
         int32_t qty = (agf.ammo_quantity > 0) ? agf.ammo_quantity : 20;
         (void)arc_inv_set_quantity(gs->invw, h, qty);
     }
@@ -1988,6 +2087,7 @@ static uint32_t game_item_spawn(arc_game_session *gs, int surface, int32_t pro_i
 }
 
 #if ARCPORT_HAVE_SDL
+
 typedef struct {
     arc_inv_world *invw;
     int32_t        inv_pc_h, inv_loot_h, inv_bar_h;
@@ -2011,7 +2111,7 @@ static int game_inv_stage_init(game_inv_stage *sg)
     if (!sg->invw) {
         sg->invw = arc_inv_world_create();
         if (!sg->invw) return 0;
-        arc_inv_world_set_rules(sg->invw, &k_inv_rules);
+        arc_inv_world_set_rules(sg->invw, &(arc_inv_rules){ .carry_capacity = arc_inv_arcanum_capacity });
     }
     if (sg->inv_pc_h == 0 &&
         arc_inv_new(sg->invw, ARC_ITEM_CONTAINER, 0, &sg->inv_pc_h) != ARC_INV_OK)
@@ -2114,6 +2214,7 @@ static void game_inv_stage_adopt(arc_game_session *gs, game_inv_stage *sg)
     gs->inv_pro_handles = sg->inv_pro_handles;
     gs->inv_pro_n       = sg->inv_pro_n;
     gs->inv_pro_cap     = sg->inv_pro_cap;
+    game_inv_apply_rules(gs);
     memset(sg, 0, sizeof *sg);
 }
 #endif
@@ -2138,6 +2239,13 @@ static uint32_t game_item_spawn_stacked(arc_game_session *gs, int surface,
         arc_inv_set_pro_id(gs->invw, h, pro_id) != ARC_INV_OK) {
         arc_inv_destroy(gs->invw, h);
         return 0;
+    }
+    arc_map_gameplay_fields agf;
+    if (game_resolve_gameplay_fields(gs, pro_id, &agf) == ARC_FMT_OK) {
+        if (agf.has_weight)
+            arc_inv_set_weight(gs->invw, h, agf.item_weight);
+        if (agf.has_worth && agf.item_worth > 0)
+            arc_inv_set_base_worth(gs->invw, h, agf.item_worth);
     }
     int32_t cell2 = (int32_t)arc_inv_collection_count(gs->invw, holder);
     if (arc_inv_insert(gs->invw, holder, h, cell2) != ARC_INV_OK) {
@@ -2260,15 +2368,135 @@ static void game_recalc_pc_equipment_stats(const arc_game_session *gs,
                                            arc_ui_hud_model *hm,
                                            int32_t out_dr[5]);
 
+#if ARCPORT_HAVE_SDL
+static int game_inv_wield_uid_slot(arc_game_session *gs, uint32_t uid, int slot)
+{
+    if (!gs || !gs->invw || !gs->inv_pc_h) return 0;
+    arc_inv_world *w = gs->invw;
+    int32_t holder = gs->inv_pc_h;
+    int32_t item = uid ? arc_inv_find_uid(w, uid) : 0;
+    if (uid && (!item || arc_inv_parent(w, item) != holder ||
+                !game_inv_slot_accepts_item(gs, w, slot, item)))
+        return 0;
+
+    int32_t prev = arc_inv_wielded_in(w, holder, slot);
+    if (item == prev) return 1;
+    int32_t orig_item_loc = item ? arc_inv_location(w, item) : 0;
+    int item_was_wielded = item && arc_inv_loc_is_equip(orig_item_loc);
+    int32_t orig_item_slot = item_was_wielded ? arc_inv_loc_slot(orig_item_loc) : -1;
+    int32_t cell = 0;
+    for (;;) {
+        int occupied = 0;
+        size_t count = arc_inv_collection_count(w, holder);
+        for (size_t k = 0; k < count; ++k) {
+            int32_t h = arc_inv_collection_at(w, holder, k);
+            if (arc_inv_location(w, h) == cell) { occupied = 1; break; }
+        }
+        if (!occupied) break;
+        ++cell;
+    }
+    if (prev && arc_inv_unwield(w, prev, cell) != ARC_INV_OK) return 0;
+    if (item && arc_inv_is_wielding(w, holder, item)) {
+        cell = 0;
+        for (;;) {
+            int occupied = 0;
+            size_t count = arc_inv_collection_count(w, holder);
+            for (size_t k = 0; k < count; ++k) {
+                int32_t h = arc_inv_collection_at(w, holder, k);
+                if (h != item && arc_inv_location(w, h) == cell) { occupied = 1; break; }
+            }
+            if (!occupied) break;
+            ++cell;
+        }
+        if (arc_inv_unwield(w, item, cell) != ARC_INV_OK) {
+            if (prev) (void)arc_inv_wield(w, holder, prev, slot);
+            return 0;
+        }
+    }
+    if (item && arc_inv_wield(w, holder, item, slot) != ARC_INV_OK) {
+        if (item_was_wielded)
+            (void)arc_inv_wield(w, holder, item, orig_item_slot);
+        if (prev) (void)arc_inv_wield(w, holder, prev, slot);
+        return 0;
+    }
+    return 1;
+}
+
+static void game_weapon_save_hp(arc_game_session *gs);
+
+static void game_weapon_sync_hp(arc_game_session *gs, uint32_t uid, int32_t base_max_hp)
+{
+    if (!gs) return;
+    if (uid == 0 || base_max_hp <= 0) {
+        game_weapon_save_hp(gs);
+        gs->eq_weapon_hp_uid = uid;
+        gs->eq_weapon_max_hp = 0;
+        gs->eq_weapon_hp = 0;
+        return;
+    }
+    if (gs->eq_weapon_hp_uid == uid && gs->eq_weapon_max_hp > 0 &&
+        gs->eq_weapon_max_hp <= base_max_hp) {
+        game_weapon_save_hp(gs);
+        return;
+    }
+    game_weapon_save_hp(gs);
+    gs->eq_weapon_hp_uid = uid;
+    int32_t cur = 0, max = 0;
+    int32_t h = arc_inv_find_uid(gs->invw, uid);
+    if (h && arc_inv_durability(gs->invw, h, &cur, &max) && max > 0) {
+        gs->eq_weapon_max_hp = max < base_max_hp ? max : base_max_hp;
+        gs->eq_weapon_hp = cur > gs->eq_weapon_max_hp ? gs->eq_weapon_max_hp : cur;
+    } else {
+        gs->eq_weapon_max_hp = base_max_hp;
+        gs->eq_weapon_hp = h && (arc_inv_flags(gs->invw, h) & ARC_IF_BROKEN) ? 0 : base_max_hp;
+    }
+    game_weapon_save_hp(gs);
+}
+
+static void game_auto_equip_pc(arc_game_session *gs, arc_ui_hud_model *hm,
+                               arc_real_map_scene *rms, int empty_only);
+#endif
+
+static void game_weapon_save_hp(arc_game_session *gs)
+{
+    if (!gs || !gs->invw || !gs->eq_weapon_hp_uid || gs->eq_weapon_max_hp <= 0) return;
+    int32_t h = arc_inv_find_uid(gs->invw, gs->eq_weapon_hp_uid);
+    if (!h) return;
+    int32_t hp = gs->eq_weapon_hp;
+    if (hp < 0) hp = 0;
+    if (hp > gs->eq_weapon_max_hp) hp = gs->eq_weapon_max_hp;
+    (void)arc_inv_set_durability(gs->invw, h, hp, gs->eq_weapon_max_hp);
+    uint32_t fl = arc_inv_flags(gs->invw, h);
+    (void)arc_inv_set_flags(gs->invw, h, hp == 0 ? (fl | ARC_IF_BROKEN) : (fl & ~ARC_IF_BROKEN));
+}
+
 static void game_clear_equipment_slot(arc_game_session *gs, arc_ui_hud_model *hm,
                                       arc_real_map_scene *rms,
                                       const game_equipment_slot slots[9], int pslot)
 {
+    if (gs && gs->invw && gs->inv_pc_h) {
+        int32_t item = arc_inv_wielded_in(gs->invw, gs->inv_pc_h, pslot);
+        if (item) {
+            int32_t cell = 0;
+            for (;;) {
+                int occupied = 0;
+                size_t count = arc_inv_collection_count(gs->invw, gs->inv_pc_h);
+                for (size_t k = 0; k < count; ++k) {
+                    int32_t h = arc_inv_collection_at(gs->invw, gs->inv_pc_h, k);
+                    if (arc_inv_location(gs->invw, h) == cell) { occupied = 1; break; }
+                }
+                if (!occupied) break;
+                ++cell;
+            }
+            if (arc_inv_unwield(gs->invw, item, cell) != ARC_INV_OK) return;
+        }
+    }
     *slots[pslot].name = NULL;
     *slots[pslot].uid = 0;
     slots[pslot].buf[0] = '\0';
     *slots[pslot].art = (arc_ui_art_slice){ NULL, 0, 0 };
     if (pslot == 0 && gs) {
+        game_weapon_save_hp(gs);
         gs->eq_weapon_hp_uid = 0;
         gs->eq_weapon_hp = 0;
         gs->eq_weapon_max_hp = 0;
@@ -2293,6 +2521,24 @@ static void game_clear_equipment_slot(arc_game_session *gs, arc_ui_hud_model *hm
 
 /* Add a name+uid pair to the PC pack VIEW (only after the world-level add or
  * transfer succeeded). */
+static int game_fallback_item_weight(const char *name);
+
+static void game_item_seed_fallback_weight(arc_game_session *gs, uint32_t uid, const char *name)
+{
+    if (!gs || !gs->invw || !uid) return;
+    int32_t h = arc_inv_find_uid(gs->invw, uid);
+    if (!h || arc_inv_weight(gs->invw, h) != 0) return;
+    arc_map_gameplay_fields gf = {0};
+    if (game_resolve_gameplay_fields(gs, arc_inv_pro_id(gs->invw, h), &gf) == ARC_FMT_OK &&
+        gf.has_weight) {
+        if (gf.item_weight != 0) (void)arc_inv_set_weight(gs->invw, h, gf.item_weight);
+        return;
+    }
+    if (!name || !name[0]) return;
+    int32_t wt = game_fallback_item_weight(name);
+    if (wt != 0) (void)arc_inv_set_weight(gs->invw, h, wt);
+}
+
 static void game_inv_view_add(arc_game_session *gs, arc_ui_hud_model *hm,
                               const char *name, uint32_t uid)
 {
@@ -2300,6 +2546,7 @@ static void game_inv_view_add(arc_game_session *gs, arc_ui_hud_model *hm,
     snprintf(gs->inv_bufs[hm->inv_count], sizeof gs->inv_bufs[0], "%s", name);
     hm->inv_items[hm->inv_count] = gs->inv_bufs[hm->inv_count];
     gs->inv_uids[hm->inv_count] = uid;
+    game_item_seed_fallback_weight(gs, uid, name);
     hm->inv_count++;
     game_inv_cursor_sync_visible(gs->hud_ref, hm);
 }
@@ -2615,6 +2862,14 @@ static int32_t game_barter_sell_price(int32_t worth, int haggle_rank, int reacti
 }
 #endif
 
+static int32_t game_pc_carry_capacity(arc_game_session *gs, const arc_ui_hud_model *hm)
+{
+    int32_t str = hm ? hm->pc_stats[0] : 8;
+    if (gs && gs->invw && gs->inv_pc_h)
+        arc_inv_set_strength(gs->invw, gs->inv_pc_h, str);
+    return arc_inv_arcanum_capacity(NULL, str);
+}
+
 static uint64_t game_hud_art_hash_word(uint64_t h, uint64_t v)
 {
     return (h ^ v) * UINT64_C(1099511628211);
@@ -2631,10 +2886,45 @@ static uint64_t game_hud_art_hash_name(uint64_t h, const char *name)
     return game_hud_art_hash_word(h, 0u);
 }
 
+static void game_add_wt128(int64_t *hi, uint64_t *lo, int64_t delta)
+{
+    uint64_t ulo = (uint64_t)delta;
+    int64_t uhi = delta < 0 ? -1 : 0;
+    uint64_t nlo = *lo + ulo;
+    int64_t carry = nlo < *lo ? 1 : 0;
+    *lo = nlo;
+    *hi += uhi + carry;
+}
+
+static int64_t game_clamp_wt128(int64_t hi, uint64_t lo)
+{
+    if (hi > 0 || (hi == 0 && lo > (uint64_t)INT64_MAX)) return INT64_MAX;
+    if (hi < -1 || (hi == -1 && lo < (uint64_t)INT64_MIN)) return INT64_MIN;
+    return (int64_t)lo;
+}
+
+static int32_t game_item_effective_weight(arc_game_session *gs, int32_t item_h,
+                                          const char *fallback_name)
+{
+    int32_t w = (gs && gs->invw && item_h) ? arc_inv_weight(gs->invw, item_h) : 0;
+    if (w != 0) return w;
+    if (gs && gs->invw && item_h) {
+        int32_t pid = arc_inv_pro_id(gs->invw, item_h);
+        arc_map_gameplay_fields gf = {0};
+        if (pid != 0 && game_resolve_gameplay_fields(gs, pid, &gf) == ARC_FMT_OK && gf.has_weight)
+            return gf.item_weight;
+    }
+    return (fallback_name && fallback_name[0]) ? game_fallback_item_weight(fallback_name) : 0;
+}
+
 static void game_sync_hud_item_art(arc_game_session *gs, arc_ui_hud_model *hm)
 {
     if (!gs || !hm) return;
+    hm->pc_max_wt = game_pc_carry_capacity(gs, hm);
+    int64_t wt_hi = 0;
+    uint64_t wt_lo = 0;
     size_t icnt = hm->inv_count > 12 ? 12 : hm->inv_count;
+    size_t inv_all = hm->inv_count > GAME_INV_CAP ? GAME_INV_CAP : hm->inv_count;
     size_t bcnt = hm->barter_count > ARC_UI_BARTER_ITEMS ? ARC_UI_BARTER_ITEMS : hm->barter_count;
     size_t lcnt = hm->loot_count > 6 ? 6 : hm->loot_count;
     const char *eq_names[9] = {
@@ -2647,66 +2937,85 @@ static void game_sync_hud_item_art(arc_game_session *gs, arc_ui_hud_model *hm)
         gs->eq_ring_uid,     gs->eq_ring2_uid,    gs->eq_helmet_uid,
         gs->eq_gauntlet_uid, gs->eq_shield_uid,   gs->eq_neck_uid
     };
+    if (gs->invw && gs->inv_pc_h) {
+        size_t count = arc_inv_collection_count(gs->invw, gs->inv_pc_h);
+        for (size_t k = 0; k < count; ++k) {
+            int32_t item_h = arc_inv_collection_at(gs->invw, gs->inv_pc_h, k);
+            uint32_t uid = arc_inv_uid(gs->invw, item_h);
+            const char *hud_name = NULL;
+            if (uid != 0) {
+                for (size_t i = 0; i < inv_all; ++i) {
+                    if (gs->inv_uids[i] == uid) { hud_name = hm->inv_items[i]; break; }
+                }
+            }
+            if (!hud_name && uid != 0) {
+                for (size_t i = 0; i < 9; ++i) {
+                    if (eq_uids[i] == uid) { hud_name = eq_names[i]; break; }
+                }
+            }
+            int64_t item_wt = (int64_t)game_item_effective_weight(gs, item_h, hud_name) *
+                              arc_inv_quantity(gs->invw, item_h);
+            game_add_wt128(&wt_hi, &wt_lo, item_wt);
+        }
+    }
     /* Session-local cache key; pointer values never enter traces or saves.
      * Include string contents because the HUD also uses mutable name buffers. */
     uint64_t h = game_hud_art_hash_word(UINT64_C(14695981039346656037), (uintptr_t)hm);
     h = game_hud_art_hash_word(h, (uintptr_t)gs->invw);
     h = game_hud_art_hash_word(h, (uintptr_t)gs->protos_ref);
     h = game_hud_art_hash_word(h, hm->inv_count);
-    for (size_t i = 0; i < icnt; i++) {
+    for (size_t i = 0; i < inv_all; i++) {
         h = game_hud_art_hash_word(h, gs->inv_uids[i]);
         h = game_hud_art_hash_name(h, hm->inv_items[i]);
-        if (gs->invw && gs->inv_uids[i] != 0) {
-            int32_t item_h = arc_inv_find_uid(gs->invw, gs->inv_uids[i]);
+        int32_t item_h = gs->invw && gs->inv_uids[i]
+            ? arc_inv_find_uid(gs->invw, gs->inv_uids[i]) : 0;
+        if (item_h) {
             h = game_hud_art_hash_word(h, (uint32_t)item_h);
-            h = game_hud_art_hash_word(h, (uint32_t)(item_h ? arc_inv_pro_id(gs->invw, item_h) : 0));
-            h = game_hud_art_hash_word(h, (uint32_t)(item_h ? arc_inv_quantity(gs->invw, item_h) : 0));
-            h = game_hud_art_hash_word(h, (uint32_t)(item_h ? arc_inv_weight(gs->invw, item_h) : 0));
+            h = game_hud_art_hash_word(h, (uint32_t)arc_inv_pro_id(gs->invw, item_h));
+        }
+        if (hm->inv_items[i] && !item_h) {
+            game_add_wt128(&wt_hi, &wt_lo,
+                           game_fallback_item_weight(hm->inv_items[i]));
         }
     }
-    h = game_hud_art_hash_word(h, (uint32_t)hm->pc_ac);
-    h = game_hud_art_hash_word(h, (uint32_t)hm->pc_cur_wt);
-    h = game_hud_art_hash_word(h, (uint32_t)hm->pc_stats[0]);
     for (size_t i = 0; i < 9; i++) {
         h = game_hud_art_hash_word(h, eq_uids[i]);
         h = game_hud_art_hash_name(h, eq_names[i]);
+        int32_t item_h = gs->invw && eq_uids[i] != 0
+            ? arc_inv_find_uid(gs->invw, eq_uids[i]) : 0;
+        int in_pack = 0;
+        if (eq_uids[i] != 0) {
+            for (size_t k = 0; k < inv_all; ++k) {
+                if (gs->inv_uids[k] == eq_uids[i]) { in_pack = 1; break; }
+            }
+        }
+        if (eq_names[i] && !in_pack && !item_h) {
+            game_add_wt128(&wt_hi, &wt_lo, game_fallback_item_weight(eq_names[i]));
+        }
         if (gs->invw && eq_uids[i] != 0) {
-            int32_t item_h = arc_inv_find_uid(gs->invw, eq_uids[i]);
             h = game_hud_art_hash_word(h, (uint32_t)item_h);
             h = game_hud_art_hash_word(h, (uint32_t)(item_h ? arc_inv_pro_id(gs->invw, item_h) : 0));
         }
     }
+    int64_t total_wt = game_clamp_wt128(wt_hi, wt_lo);
+    gs->pc_cur_wt_i64 = total_wt;
+    hm->pc_cur_wt = total_wt < 0 ? 0 : total_wt > INT32_MAX ? INT32_MAX : (int32_t)total_wt;
+    h = game_hud_art_hash_word(h, (uint32_t)hm->pc_ac);
+    h = game_hud_art_hash_word(h, (uint32_t)hm->pc_cur_wt);
+    h = game_hud_art_hash_word(h, (uint32_t)hm->pc_stats[0]);
     h = game_hud_art_hash_word(h, hm->barter_count);
     for (size_t i = 0; i < bcnt; i++) h = game_hud_art_hash_word(h, gs->bar_uids[i]);
     h = game_hud_art_hash_word(h, hm->loot_count);
     for (size_t i = 0; i < lcnt; i++) h = game_hud_art_hash_word(h, gs->loot_uids[i]);
     if (gs->hud_art_synced && gs->hud_art_hash == h) return;
 
-    int total_wt = 0;
     for (size_t i = 0; i < 12; i++) {
         if (i < icnt && gs->inv_uids[i] != 0) {
             hm->inv_art[i] = game_resolve_uid_item_art(gs, gs->inv_uids[i], 0);
-            int wt = -1;
-            if (gs->invw) {
-                int32_t h = arc_inv_find_uid(gs->invw, gs->inv_uids[i]);
-                int32_t pid = (h != 0) ? arc_inv_pro_id(gs->invw, h) : 0;
-                arc_map_gameplay_fields gf;
-                memset(&gf, 0, sizeof gf);
-                if (game_resolve_gameplay_fields(gs, pid, &gf) == ARC_FMT_OK &&
-                    gf.has_weight && gf.item_weight > 0) {
-                    wt = gf.item_weight;
-                }
-            }
-            if (wt < 0) wt = game_fallback_item_weight(hm->inv_items[i]);
-            total_wt += wt;
         } else {
             hm->inv_art[i] = (arc_ui_art_slice){ NULL, 0, 0 };
-            if (i < icnt && hm->inv_items[i]) {
-                total_wt += game_fallback_item_weight(hm->inv_items[i]);
-            }
         }
     }
-    hm->pc_cur_wt = total_wt;
     game_recalc_pc_equipment_stats(gs, hm, NULL);
     for (size_t i = 0; i < ARC_UI_BARTER_ITEMS; i++) {
         if (i < bcnt && gs->bar_uids[i] != 0) {
@@ -3325,14 +3634,21 @@ static int game_open_mob_dialogue(arc_game_session *gs, arc_ui_hud *hud,
     pc.pc_is_female = (pc.pc_gender == ARC_DLGRUN_GENDER_FEMALE);
     gs->camp.dlg_bridge.pc = pc;
 
+    int32_t attachee = 0;
+    if (gs->active_dlg_mob_idx >= 0 && gs->rms_ref &&
+        (size_t)gs->active_dlg_mob_idx < gs->rms_ref->mob_count &&
+        (size_t)gs->active_dlg_mob_idx < ARC_GAME_MAX_MOBS) {
+        attachee = (int32_t)(GAME_DLG_MOB_BASE | ((uint32_t)gs->active_dlg_mob_idx & 0xFFFu));
+    }
+
     /* 1. Try firing the authentic .scr dialog script attachment (SAP_DIALOG = 9) */
     if (gs->scr_store) {
         arc_cache_entry *sce = NULL;
         if (arc_scr_store_fetch(gs->scr_store, script_id, &sce) == ARC_SCRVFS_OK && sce) {
             const arc_scr *scr = arc_scr_store_script(sce);
+            arc_vm_result vm_res = { 0, 1, 0, 0 };
             if (scr) {
-                arc_vm_result vm_res;
-                (void)arc_campaign_fire_script(&gs->camp, scr, 1, script_id, 9 /* SAP_DIALOG */, &vm_res);
+                (void)arc_campaign_fire_script(&gs->camp, scr, 1, attachee, 9 /* SAP_DIALOG */, &vm_res);
             }
             arc_scr_store_release(gs->scr_store, sce);
             if (gs->camp.dlg_runner.active ||
@@ -3348,6 +3664,7 @@ static int game_open_mob_dialogue(arc_game_session *gs, arc_ui_hud *hud,
                 hm->status_line = gs->status_buf;
                 return 1;
             }
+            if (vm_res.fired && !vm_res.halted && !vm_res.run_default) return 0;
         }
     }
 
@@ -3367,7 +3684,7 @@ static int game_open_mob_dialogue(arc_game_session *gs, arc_ui_hud *hud,
                     if (e0) start_line = e0->num;
                 }
                 if (arc_campaign_dlg_open(&gs->camp, ARC_DLGRUN_P1, d,
-                                          start_line, 1, script_id, &pc) == ARC_CAMPAIGN_OK) {
+                                          start_line, 1, attachee, &pc) == ARC_CAMPAIGN_OK) {
                     gs->active_dlg_entry = dce;
                     gs->camp.dlg_runner.dlg_num = script_id;
                     game_sync_dlg_to_hud(gs, hud, hm);
@@ -3427,7 +3744,7 @@ static void game_sync_progression_hud(arc_game_session *gs, arc_ui_hud_model *hm
                                      &hm->hp, &hm->max_hp,
                                      &hm->fatigue, &hm->max_fatigue);
     hm->pc_speed  = hm->pc_stats[2];
-    hm->pc_max_wt = hm->pc_stats[0] * 500;
+    hm->pc_max_wt = game_pc_carry_capacity(gs, hm);
     {
         int want_p2_max = 80 + (lv - 1) * 12;
         if (hm->p2_max_hp <= 0) hm->p2_max_hp = 80;
@@ -3558,7 +3875,7 @@ static void game_apply_selected_character(arc_game_session *gs,
     hm->pc_alignment = gs->pc_alignment;
     hm->pc_ac      = 4;
     hm->pc_speed   = hm->pc_stats[2];
-    hm->pc_max_wt  = hm->pc_stats[0] * 500;
+    hm->pc_max_wt  = game_pc_carry_capacity(gs, hm);
     hm->show_follower_hud = (hm->coop_active || gs->virgil_joined) ? 1 : 0;
     hm->world_map_discovered_mask = gs->world_map_discovered_mask;
     hm->rumor_count = gs->rumor_count;
@@ -3592,7 +3909,7 @@ static void game_apply_selected_character(arc_game_session *gs,
     hm->inv_items[2] = gs->inv_bufs[2];
     hm->inv_count    = 3;
     hm->eq_weapon    = NULL;
-    hm->eq_armor     = hm->inv_items[1];
+    hm->eq_armor     = NULL;
     hm->eq_boots     = NULL;
     hm->eq_ring      = NULL;
     hm->eq_ring2     = NULL;
@@ -3756,6 +4073,7 @@ static int game_sfx_fire_script(arc_game_session *gs, int32_t sound_id)
 static void game_sync_shop_inventory(arc_game_session *gs, arc_ui_hud_model *hm)
 {
     if (!gs || !hm) return;
+    if (gs->has_orig_save_base) { arc_savestate_free(&gs->orig_save_base); gs->has_orig_save_base = 0; }
     game_items_clear_pack_state(gs);
     if (gs->rms_ref) {
         gs->rms_ref->rms.p1_base_aid &= ~0xFu;
@@ -3783,43 +4101,15 @@ static void game_sync_shop_inventory(arc_game_session *gs, arc_ui_hud_model *hm)
         uint32_t uid = 0;
         if (i == 0) {
             uid = game_item_spawn(gs, GAME_ITEMS_PC, GAME_PRO_START_BASE - 3);
-            if (uid != 0) {
-                gs->eq_weapon_uid = uid;
-                gs->eq_weapon_hp_uid = uid;
-                gs->eq_weapon_hp = 100;
-                gs->eq_weapon_max_hp = 100;
-                hm->eq_weapon = hm->inv_items[cnt];
-                if (gs->rms_ref) {
-                    gs->rms_ref->rms.p1_base_aid = (gs->rms_ref->rms.p1_base_aid & ~0xFu) | 3u;
-                }
-            }
         } else if (i == 1) {
             uid = game_item_spawn(gs, GAME_ITEMS_PC, GAME_PRO_START_BASE - 4);
-            if (uid != 0) {
-                gs->eq_weapon_uid = uid;
-                gs->eq_weapon_hp_uid = uid;
-                gs->eq_weapon_hp = 80;
-                gs->eq_weapon_max_hp = 80;
-                hm->eq_weapon = hm->inv_items[cnt];
-                if (gs->rms_ref) {
-                    gs->rms_ref->rms.p1_base_aid = (gs->rms_ref->rms.p1_base_aid & ~0xFu) | 9u;
-                }
-            }
         } else if (i == 2) {
             uid = game_item_spawn_stacked(gs, GAME_ITEMS_PC, GAME_PRO_START_BASE - 5, 20);
             if (uid == 0) uid = game_item_spawn(gs, GAME_ITEMS_PC, GAME_PRO_START_BASE - 5);
         } else if (i == 3) {
             uid = game_item_spawn(gs, GAME_ITEMS_PC, GAME_PRO_START_BASE - 6);
-            if (uid != 0) {
-                gs->eq_armor_uid = uid;
-                hm->eq_armor = hm->inv_items[cnt];
-            }
         } else if (i == 4) {
             uid = game_item_spawn(gs, GAME_ITEMS_PC, GAME_PRO_START_BASE - 7);
-            if (uid != 0) {
-                gs->eq_boots_uid = uid;
-                hm->eq_boots = hm->inv_items[cnt];
-            }
         } else if (i == 5) {
             uid = game_item_spawn_stacked(gs, GAME_ITEMS_PC, GAME_PRO_CRAFT_BASE, 2);
             if (uid == 0) uid = game_item_spawn(gs, GAME_ITEMS_PC, GAME_PRO_CRAFT_BASE);
@@ -3830,10 +4120,12 @@ static void game_sync_shop_inventory(arc_game_session *gs, arc_ui_hud_model *hm)
             uid = game_item_spawn(gs, GAME_ITEMS_PC, GAME_PRO_START_BASE - 8);
         }
         gs->inv_uids[cnt] = uid;
+        game_item_seed_fallback_weight(gs, uid, hm->inv_items[cnt]);
         cnt++;
     }
     hm->inv_count = cnt;
-    game_recalc_pc_equipment_stats(gs, hm, NULL);
+/* game_sync_shop_inventory is inside #if ARCPORT_HAVE_SDL above */
+    game_auto_equip_pc(gs, hm, gs->rms_ref ? &gs->rms_ref->rms : NULL, 0);
 }
 
 static int game_mp3_mem_read(void *user, void *buf, size_t bytes)
@@ -4117,6 +4409,47 @@ static void game_splash_stop(arc_game_session *gs)
     }
 }
 #endif /* ARCPORT_HAVE_SDL */
+
+static int game_splash_load_index(arc_game_session *gs, arc_vfs *v,
+                                  int start_idx, int live_player)
+{
+    static const char * const k_splash_biks[3] = {
+        "movies\\sierralogo.bik",
+        "movies\\troikalogo.bik",
+        "movies\\intro.bik"
+    };
+    if (!gs || !v) return 0;
+    for (int bi = start_idx < 0 ? 0 : start_idx; bi < 3; ++bi) {
+        size_t blen = 0;
+        void *braw = arc_vfs_read(v, k_splash_biks[bi], &blen, NULL, 0);
+        arc_bik *bk = NULL;
+        if (braw && blen > 0 && arc_bik_open((const uint8_t *)braw, blen, &bk) == ARC_FMT_OK) {
+#if ARCPORT_HAVE_SDL
+            game_splash_stop(gs);
+#endif
+            arc_bik_free(gs->splash_bik);
+            gs->splash_bik = bk;
+            gs->splash_bik_frame = 0u;
+            gs->splash_bik_rendered_frame = 0u;
+            gs->splash_bik_rendered_any = 0;
+            gs->splash_bik_failed_frame = 0u;
+            gs->splash_bik_failed_any = 0;
+            gs->splash_bik_index = bi;
+            gs->splash_ticks = 0u;
+#if ARCPORT_HAVE_SDL
+            gs->splash_bik_path = k_splash_biks[bi];
+            if (live_player) gs->splash_bik_player = arc_bik_player_open_mem(braw, blen, 44100);
+#else
+            (void)live_player;
+#endif
+            free(braw);
+            return 1;
+        }
+        arc_bik_free(bk);
+        free(braw);
+    }
+    return 0;
+}
 
 static void resolve_default_save_dir(char *out, size_t cap, const char *cli_save_dir)
 {
@@ -4494,6 +4827,13 @@ static int game_vm_obj_tile(arc_game_session *gs, int32_t obj, int32_t *tx, int3
 static int game_vm_mob_index(arc_game_session *gs, int32_t obj)
 {
     if (!gs || !gs->rms_ref || obj <= 0) return -1;
+    if (((uint32_t)obj & 0xFFFFF000u) == GAME_DLG_MOB_BASE) {
+        size_t dmi = (size_t)((uint32_t)obj & 0xFFFu);
+        if ((int)dmi != gs->active_dlg_mob_idx ||
+            dmi >= gs->rms_ref->mob_count || dmi >= ARC_GAME_MAX_MOBS) return -1;
+        if (gs->rms_ref->mob_meta[dmi].object_flags & ARC_OBJ_FLAG_DESTROYED) return -1;
+        return (int)dmi;
+    }
     /* combat-actor mob handles (GAME_CB_MOB_BASE 0x40000000|idx — the same
      * ids actor-script bindings use as their attachee) address their mob
      * directly: a bound combat script must reach its OWN mob through
@@ -4502,7 +4842,7 @@ static int game_vm_mob_index(arc_game_session *gs, int32_t obj)
      * any arena reset) the slot's cb_mob_actor is 0 and a stale handle
      * resolves to NOTHING — never to whatever object recycled the slot
      * next (gate P2: stale-handle aliasing).                            */
-    if ((uint32_t)obj >= 0x40000000u && (uint32_t)obj < ARC_OBJACT_HANDLE_BASE) {
+    if ((uint32_t)obj >= GAME_CB_MOB_BASE && (uint32_t)obj < 0x50000000u) {
         size_t cmi = (size_t)((uint32_t)obj & 0xFFFu);   /* slot bits 0..11  */
         if (cmi >= gs->rms_ref->mob_count || cmi >= ARC_GAME_MAX_MOBS) return -1;
         return (gs->cb_mob_actor[cmi] == (uint32_t)obj) ? (int)cmi : -1;
@@ -4640,6 +4980,7 @@ static int game_vm_act_create_object(void *u, int32_t proto_id, int32_t loc_or_t
         }
         if (fi >= 0) gs->vm_objs.objs[fi].map_slot = slot;
         gs->mob_hp[slot] = (int8_t)game_combat_mob_max_hp(gs, proto_id);
+        gs->mob_max_hp[slot] = 0;
         gs->mob_looted[slot] = 0;
         gs->mob_dyn[slot] = 1; /* ARC-11: transient spawn, no map identity */
         gs->mob_ai_id[slot] = arc_campaign_mob_ai_id((uint32_t)slot); /* ARC-32 */
@@ -5055,14 +5396,90 @@ static int game_vm_act_toggle_flags(void *u, int32_t obj, uint32_t mask)
     return game_vm_apply_obj_flags(gs, obj, ~cur & mask, cur & mask);
 }
 
-/* SAT 53 SetLockState: dedicated lock model (script objects carry a real
- * `locked` field; map containers have no lock model yet — unhandled keeps
- * the action visible in the census instead of pretending success). */
+/* SAT 53 SetLockState. */
 static int game_vm_act_set_lock(void *u, int32_t obj, int32_t locked)
 {
     arc_game_session *gs = (arc_game_session *)u;
-    if (!gs || !ARC_OBJACT_HANDLE(obj)) return 0;
-    return arc_objact_set_locked(&gs->vm_objs, obj, locked) == 0 ? 1 : 0;
+    if (!gs) return 0;
+    if (ARC_OBJACT_HANDLE(obj)) {
+        arc_objact_obj o;
+        if (arc_objact_set_locked(&gs->vm_objs, obj, locked) != 0) return 0;
+        if (gs->rms_ref && arc_objact_get(&gs->vm_objs, obj, &o) == 0 && o.map_slot >= 0 &&
+            (size_t)o.map_slot < gs->rms_ref->mob_count && (size_t)o.map_slot < ARC_GAME_MAX_MOBS &&
+            (gs->rms_ref->mob_meta[o.map_slot].object_type == ARC_OBJ_TYPE_CONTAINER ||
+             gs->rms_ref->mob_meta[o.map_slot].object_type == ARC_OBJ_TYPE_PORTAL)) {
+            gs->mob_unlocked[o.map_slot] = locked ? 0u : 1u;
+            if (locked) gs->rms_ref->mob_meta[o.map_slot].lock_flags |= 1u;
+            else gs->rms_ref->mob_meta[o.map_slot].lock_flags &= ~1u;
+            for (int i = 0; i < ARC_OBJACT_MAX; i++) {
+                if (gs->vm_objs.objs[i].active && gs->vm_objs.objs[i].map_slot == o.map_slot &&
+                    gs->vm_objs.objs[i].handle != obj)
+                    (void)arc_objact_set_locked(&gs->vm_objs, gs->vm_objs.objs[i].handle, locked);
+            }
+        }
+        return 1;
+    }
+    int mi = game_vm_mob_index(gs, obj);
+    if (mi < 0 || !gs->rms_ref) return 0;
+    if (gs->rms_ref->mob_meta[mi].object_type != ARC_OBJ_TYPE_CONTAINER &&
+        gs->rms_ref->mob_meta[mi].object_type != ARC_OBJ_TYPE_PORTAL) return 0;
+    gs->mob_unlocked[mi] = locked ? 0u : 1u;
+    if (locked) gs->rms_ref->mob_meta[mi].lock_flags |= 1u;
+    else gs->rms_ref->mob_meta[mi].lock_flags &= ~1u;
+    for (int i = 0; i < ARC_OBJACT_MAX; i++) {
+        if (gs->vm_objs.objs[i].active && gs->vm_objs.objs[i].map_slot == mi)
+            (void)arc_objact_set_locked(&gs->vm_objs, gs->vm_objs.objs[i].handle, locked);
+    }
+    return 1;
+}
+
+static int game_vm_act_toggle_open(void *u, int32_t obj)
+{
+    arc_game_session *gs = (arc_game_session *)u;
+    if (!gs || !gs->rms_ref) return 0;
+    int mi;
+    if (ARC_OBJACT_HANDLE(obj)) {
+        arc_objact_obj o;
+        if (arc_objact_get(&gs->vm_objs, obj, &o) != 0 || o.map_slot < 0 ||
+            (size_t)o.map_slot >= gs->rms_ref->mob_count ||
+            (size_t)o.map_slot >= ARC_GAME_MAX_MOBS) return 0;
+        mi = o.map_slot;
+    } else mi = game_vm_mob_index(gs, obj);
+    if (mi < 0) return 0;
+    if (gs->rms_ref->mob_meta[mi].object_type == ARC_OBJ_TYPE_PORTAL) {
+        if ((gs->rms_ref->mob_meta[mi].lock_flags & 1u) && !gs->mob_unlocked[mi]) return 0;
+        gs->rms_ref->mob_meta[mi].object_flags ^= ARC_OBJ_FLAG_NO_BLOCK;
+        gs->rms_ref->mob_objs[mi].object_flags ^= ARC_OBJ_FLAG_NO_BLOCK;
+        return 1;
+    }
+    if (gs->rms_ref->mob_meta[mi].object_type == ARC_OBJ_TYPE_CONTAINER) {
+        if ((gs->rms_ref->mob_meta[mi].lock_flags & 1u) && !gs->mob_unlocked[mi]) return 0;
+        gs->rms_ref->mob_meta[mi].lock_flags ^= 2u;
+        return 1;
+    }
+    return 0;
+}
+
+static int game_vm_act_change_script(void *u, int32_t obj, int32_t sap, int32_t script_id)
+{
+    arc_game_session *gs = (arc_game_session *)u;
+    if (sap != 9) return 0;
+    int mi = game_vm_mob_index(gs, obj);
+    if (mi < 0 || script_id < 0) return 0;
+    if (script_id == 0) {
+        gs->rms_ref->mob_meta[mi].dialog_script_id = 0;
+        return 1;
+    }
+    arc_cache_entry *sce = NULL;
+    if (!gs->scr_store || arc_scr_store_fetch(gs->scr_store, script_id, &sce) != ARC_SCRVFS_OK || !sce)
+        return 0;
+    if (!arc_scr_store_script(sce)) {
+        arc_scr_store_release(gs->scr_store, sce);
+        return 0;
+    }
+    arc_scr_store_release(gs->scr_store, sce);
+    gs->rms_ref->mob_meta[mi].dialog_script_id = script_id;
+    return 1;
 }
 
 /* SAT 82 PlaySound / 83 PlaySoundOn: census'd (vm_sounds_played + per-object
@@ -5352,7 +5769,9 @@ static int game_vm_act_heal_hp(void *u, int32_t target, int32_t amount)
     }
     int mi = game_vm_effect_mob_index(gs, target);
     if (mi < 0 || gs->mob_hp[mi] <= 0) return 0;   /* corpse: not healable  */
-    int mx = game_combat_mob_max_hp(gs, gs->rms_ref->mob_meta[mi].proto_num);
+    int mx = (gs && (size_t)mi < ARC_GAME_MAX_MOBS && gs->mob_max_hp[mi] > 0)
+                 ? (int)gs->mob_max_hp[mi]
+                 : game_combat_mob_max_hp(gs, gs->rms_ref->mob_meta[mi].proto_num);
     if ((int)gs->mob_hp[mi] > mx) mx = (int)gs->mob_hp[mi];  /* never shrink */
     /* hook r1: int64 arithmetic — mob_hp + amount must not overflow int
      * for extreme operands (amount up to INT32_MAX) before the clamp      */
@@ -5517,8 +5936,6 @@ static void game_vm_on_float_line(void *u, int32_t msg, int32_t obj)
  * flat counter, flat +350 XP, flat 24 HP). Everything below only BUILDS actor
  * data from real state; initiative, AP gating, to-hit rolls, DR, death, and
  * counter damage are resolved exclusively by src/game/combat.c. */
-#define GAME_CB_MOB_BASE  0x40000000u
-
 /* Generational combat-mob ids (ARC-06 gate: stale-handle safety). Layout:
  * GAME_CB_MOB_BASE | gen<<12 | mob_index (index < 4096 = 12 bits, gen 16
  * bits; max id 0x4FFF_FFFF stays below ARC_OBJACT_HANDLE_BASE). Every NEW
@@ -5563,7 +5980,9 @@ static int game_combat_mob_max_hp(const arc_game_session *gs, int32_t proto_num)
 static int game_combat_mob_pool_max(const arc_game_session *gs, size_t mi,
                                     int32_t proto_num)
 {
-    int mx = game_combat_mob_max_hp(gs, proto_num);
+    int mx = (gs && mi < ARC_GAME_MAX_MOBS && gs->mob_max_hp[mi] > 0)
+                 ? (int)gs->mob_max_hp[mi]
+                 : game_combat_mob_max_hp(gs, proto_num);
     int cur = gs ? (int)gs->mob_hp[mi] : 0;
     return cur > mx ? cur : mx;
 }
@@ -5613,6 +6032,100 @@ static int game_classify_weapon(const arc_map_gameplay_fields *wgf)
         return GAME_WCLASS_FIREARM;
     }
     return GAME_WCLASS_BOW;
+}
+
+static void game_auto_equip_pc(arc_game_session *gs, arc_ui_hud_model *hm,
+                               arc_real_map_scene *rms, int empty_only)
+{
+    if (!gs || !hm || !gs->invw || !gs->inv_pc_h) return;
+    game_weapon_save_hp(gs);
+    (void)(empty_only ? arc_inv_auto_equip_empty(gs->invw, gs->inv_pc_h)
+                      : arc_inv_auto_equip(gs->invw, gs->inv_pc_h));
+    game_equipment_slot slots[9];
+    game_equipment_slots(gs, hm, slots);
+    for (int e = 0; e < 9; e++) {
+        int32_t h = arc_inv_wielded_in(gs->invw, gs->inv_pc_h, e);
+        if (!h) {
+            if (!empty_only) game_clear_equipment_slot(gs, hm, rms, slots, e);
+            continue;
+        }
+        uint32_t uid = arc_inv_uid(gs->invw, h);
+        int found = 0;
+        for (size_t i = 0; i < hm->inv_count && i < GAME_INV_CAP; i++) {
+            if (gs->inv_uids[i] == uid) {
+                *slots[e].uid = uid;
+                *slots[e].name = hm->inv_items[i];
+                slots[e].buf[0] = '\0';
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            *slots[e].uid = uid;
+            snprintf(slots[e].buf, 64, "Equipped #%u", (unsigned)arc_inv_pro_id(gs->invw, h));
+            *slots[e].name = slots[e].buf;
+        }
+        arc_map_gameplay_fields gf = {0};
+        int32_t pro_id = arc_inv_pro_id(gs->invw, h);
+        if (game_resolve_gameplay_fields(gs, pro_id, &gf) != ARC_FMT_OK) {
+            if (e == 1 && rms && gs->vfs_borrowed) {
+                uint32_t cand = rms->p1_base_aid & ~(0xFu << 20);
+                arc_objaid_result cres;
+                if (arc_objaid_resolve(&rms->objaid_tables, cand, game_vfs_exists_cb,
+                                       gs->vfs_borrowed, &cres) == ARC_FMT_OK && cres.file_exists)
+                    rms->p1_base_aid = cand;
+            }
+            if (e == 0 && pro_id == GAME_PRO_START_BASE - 3) {
+                game_weapon_sync_hp(gs, uid, 100);
+                if (rms) rms->p1_base_aid = (rms->p1_base_aid & ~0xFu) | 3u;
+            } else if (e == 0 && pro_id == GAME_PRO_START_BASE - 4) {
+                game_weapon_sync_hp(gs, uid, 80);
+                if (rms) rms->p1_base_aid = (rms->p1_base_aid & ~0xFu) | 9u;
+            }
+            continue;
+        }
+        if (e == 0) {
+            game_weapon_sync_hp(gs, uid, gf.hp_pts);
+            if (rms) {
+                unsigned nib = 4u;
+                int wc = game_classify_weapon(&gf);
+                if (wc == GAME_WCLASS_BOW) nib = 8u;
+                else if (wc == GAME_WCLASS_FIREARM) nib = gf.weapon_range >= 16 ? 10u : 9u;
+                else if (wc == GAME_WCLASS_THROWING || (gf.weapon_dmg_max > 0 && gf.weapon_dmg_max <= 6)) nib = 2u;
+                else if (gf.weapon_dmg_max > 12) nib = 3u;
+                rms->p1_base_aid = (rms->p1_base_aid & ~0xFu) | nib;
+            }
+        } else if (rms && gs->vfs_borrowed && e == 1) {
+            uint32_t sub = (gf.item_inv_aid >> 6) & 0xFu;
+            uint32_t tries[2] = { (sub >= 1u && sub <= 8u) ? sub : 2u, 2u };
+            int armor_set = 0;
+            for (int ti = 0; ti < 2; ti++) {
+                uint32_t cand = (rms->p1_base_aid & ~(0xFu << 20)) | (tries[ti] << 20);
+                arc_objaid_result res;
+                if (arc_objaid_resolve(&rms->objaid_tables, cand, game_vfs_exists_cb,
+                                       gs->vfs_borrowed, &res) == ARC_FMT_OK && res.file_exists) {
+                    rms->p1_base_aid = cand;
+                    armor_set = 1;
+                    break;
+                }
+            }
+            if (!armor_set) {
+                uint32_t cand = rms->p1_base_aid & ~(0xFu << 20);
+                arc_objaid_result cres;
+                if (arc_objaid_resolve(&rms->objaid_tables, cand, game_vfs_exists_cb,
+                                       gs->vfs_borrowed, &cres) == ARC_FMT_OK && cres.file_exists)
+                    rms->p1_base_aid = cand;
+            }
+        } else if (rms && gs->vfs_borrowed && e == 7) {
+            uint32_t cand = rms->p1_base_aid | (1u << 19);
+            arc_objaid_result res;
+            if (arc_objaid_resolve(&rms->objaid_tables, cand, game_vfs_exists_cb,
+                                   gs->vfs_borrowed, &res) == ARC_FMT_OK && res.file_exists)
+                rms->p1_base_aid = cand;
+        }
+    }
+    game_recalc_pc_equipment_stats(gs, hm, NULL);
+    game_inv_cursor_sync_visible(gs->hud_ref, hm);
 }
 
 static int32_t game_weapon_ap_cost(int32_t weapon_speed)
@@ -5779,15 +6292,18 @@ static int game_find_or_consume_ammo(arc_game_session *gs, arc_ui_hud_model *hm,
     return (rem == 0);
 }
 
-static int game_pc_encumbrance_tier(const arc_ui_hud_model *hm)
+static int game_pc_encumbrance_tier(const arc_game_session *gs, const arc_ui_hud_model *hm)
 {
     if (!hm) return 0;
-    int32_t max_wt = (hm->pc_max_wt > 0) ? hm->pc_max_wt : 4000;
-    int32_t cur_wt = hm->pc_cur_wt;
+    int64_t max_wt = hm->pc_max_wt > 0 ? hm->pc_max_wt :
+        (hm->pc_stats[0] > 0 ? arc_inv_arcanum_capacity(NULL, hm->pc_stats[0]) : 0);
+    int64_t cur_wt = (gs && hm->pc_cur_wt == INT32_MAX && gs->pc_cur_wt_i64 > INT32_MAX)
+        ? gs->pc_cur_wt_i64 : (int64_t)hm->pc_cur_wt;
+    if (cur_wt <= 0) return 0;
+    if (max_wt <= 0 || cur_wt > max_wt) return 3;
     if (cur_wt * 2 <= max_wt) return 0;
     if (cur_wt * 4 <= max_wt * 3) return 1;
-    if (cur_wt <= max_wt) return 2;
-    return 3;
+    return 2;
 }
 
 /* (Re)sync the PC actor from the live HUD state (stats may have changed since
@@ -5811,7 +6327,7 @@ static void game_combat_sync_pc(arc_game_session *gs, arc_ui_hud_model *hm)
     d.speed        = arc_combat_arcanum_dx_speed(hm->pc_stats[2]);
     {
         static const int32_t k_enc_spd_pen[4] = { 0, 1, 2, 4 };
-        int et = game_pc_encumbrance_tier(hm);
+        int et = game_pc_encumbrance_tier(gs, hm);
         d.speed -= k_enc_spd_pen[et];
         if (d.speed < 2) d.speed = 2;
     }
@@ -5873,22 +6389,13 @@ static void game_combat_sync_pc(arc_game_session *gs, arc_ui_hud_model *hm)
     d.dr_poison = pc_dr[3];
     d.called_shot = (int32_t)gs->p1_called_shot;
     if (gs->eq_weapon_uid == 0 || !has_wep) {
-        gs->eq_weapon_hp_uid = 0;
-        gs->eq_weapon_hp = 0;
-        gs->eq_weapon_max_hp = 0;
+        game_weapon_sync_hp(gs, 0, 0);
     } else if (wgf.hp_pts > 0) {
-        if (gs->eq_weapon_hp_uid != gs->eq_weapon_uid ||
-            gs->eq_weapon_max_hp != wgf.hp_pts) {
-            gs->eq_weapon_hp_uid = gs->eq_weapon_uid;
-            gs->eq_weapon_max_hp = wgf.hp_pts;
-            gs->eq_weapon_hp = wgf.hp_pts;
-        }
+        game_weapon_sync_hp(gs, gs->eq_weapon_uid, wgf.hp_pts);
         d.weapon_max_hp = gs->eq_weapon_max_hp;
         d.weapon_hp = gs->eq_weapon_hp;
     } else {
-        gs->eq_weapon_hp_uid = gs->eq_weapon_uid;
-        gs->eq_weapon_max_hp = 0;
-        gs->eq_weapon_hp = 0;
+        game_weapon_sync_hp(gs, gs->eq_weapon_uid, 0);
     }
     d.backstab_bonus_pct = (gs->p1_prowling && wclass == GAME_WCLASS_MELEE)
                                ? (25 + hm->pc_skill_ranks[4] * 15) : 0;
@@ -6449,6 +6956,12 @@ static void game_session_init(arc_game_session *gs, arc_vfs *v,
     /* ARC-26: cache the VFS sound rules (music/samples/voice) and prime
      * the SFX sample bank — fail-closed onto the ARC-15 stand-ins. */
     gs->vfs_borrowed = v;
+    size_t autoequip_len = 0;
+    char *autoequip_mes = v ? arc_vfs_read(v, "rules\\autoequip.mes", &autoequip_len, NULL, 0) : NULL;
+    if (autoequip_mes) {
+        (void)arc_inv_autoequip_parse_mes(autoequip_mes, autoequip_len, &gs->autoequip_rules);
+        free(autoequip_mes);
+    }
     game_snd_rules_init(gs, v);
     gs->hm_ref = hm;
     gs->hud_ref = hud;
@@ -6927,7 +7440,8 @@ static void game_session_init(arc_game_session *gs, arc_vfs *v,
 
     /* Initialize unified campaign host */
     gs->inv_world = arc_inv_world_create();
-    if (gs->inv_world) arc_inv_world_set_rules(gs->inv_world, &k_inv_rules);
+    if (gs->inv_world) arc_inv_world_set_rules(gs->inv_world,
+        &(arc_inv_rules){ .carry_capacity = arc_inv_arcanum_capacity });
     arc_campaign_cfg ccfg = arc_campaign_cfg_default();
     ccfg.inv_world          = gs->inv_world;
     ccfg.user_ctx           = gs;
@@ -6965,6 +7479,8 @@ static void game_session_init(arc_game_session *gs, arc_vfs *v,
     ccfg.party.act_obj_flags     = game_vm_act_obj_flags;
     ccfg.party.act_toggle_flags  = game_vm_act_toggle_flags;
     ccfg.party.act_set_lock      = game_vm_act_set_lock;
+    ccfg.party.act_toggle_open   = game_vm_act_toggle_open;
+    ccfg.party.act_change_script = game_vm_act_change_script;
     ccfg.party.act_play_sound    = game_vm_act_play_sound;
     ccfg.party.act_change_art    = game_vm_act_change_art;
     ccfg.party.on_float_line     = game_vm_on_float_line;
@@ -6979,6 +7495,7 @@ static void game_session_init(arc_game_session *gs, arc_vfs *v,
     ccfg.p2_companion_handle= 2;
     ccfg.p2_present         = 1;
     (void)arc_campaign_init(&gs->camp, &ccfg);
+    (void)game_items_world_init(gs);
     /* Exploration starts out of combat; arc_combat_init seeds default_mode=TB
      * for unit tests, which otherwise makes the first ESC press break off a
      * non-existent fight instead of opening Options and suppresses combat-begin
@@ -7090,6 +7607,10 @@ static void game_session_init(arc_game_session *gs, arc_vfs *v,
             gs->screen = ARC_GAME_SPLASH;
             gs->splash_ticks = 0u;
             gs->splash_bik_frame = 0u;
+            gs->splash_bik_rendered_frame = 0u;
+            gs->splash_bik_rendered_any = 0;
+            gs->splash_bik_failed_frame = 0u;
+            gs->splash_bik_failed_any = 0;
         } else if (strcmp(start_state, "mainmenu") == 0) {
             gs->screen = ARC_GAME_MAIN_MENU;
         } else if (strcmp(start_state, "singleplayer") == 0) {
@@ -7187,31 +7708,8 @@ static void game_session_init(arc_game_session *gs, arc_vfs *v,
             hm->skill_rollout_open = 1;
         }
     }
-    if (v) {
-        static const char * const k_splash_biks[3] = {
-            "movies\\sierralogo.bik",
-            "movies\\troikalogo.bik",
-            "movies\\intro.bik"
-        };
-        for (int bi = 0; bi < 3 && !gs->splash_bik; bi++) {
-            size_t blen = 0;
-            void *braw = arc_vfs_read(v, k_splash_biks[bi], &blen, NULL, 0);
-            if (braw && blen > 0) {
-                arc_bik *bk = NULL;
-                if (arc_bik_open((const uint8_t *)braw, blen, &bk) == ARC_FMT_OK) {
-                    gs->splash_bik = bk;
-                    gs->splash_bik_frame = 0u;
-#if ARCPORT_HAVE_SDL
-                    gs->splash_bik_path = k_splash_biks[bi];
-                    if (live_splash && gs->screen == ARC_GAME_SPLASH) {
-                        gs->splash_bik_player = arc_bik_player_open_mem(braw, blen, 44100);
-                    }
-#endif
-                }
-            }
-            free(braw);
-        }
-    }
+    (void)game_splash_load_index(gs, v, 0,
+                                 live_splash && gs->screen == ARC_GAME_SPLASH);
     if (gs->screen == ARC_GAME_INGAME) {
         game_sec_scripts_dispatch(gs);
     }
@@ -7223,6 +7721,7 @@ static void game_session_init(arc_game_session *gs, arc_vfs *v,
 static void game_session_free(arc_game_session *gs)
 {
     if (!gs) return;
+    if (gs->has_orig_save_base) arc_savestate_free(&gs->orig_save_base);
     arc_fow_destroy(&gs->fow);
     game_clear_dlg_lflag_ext(gs);
 #if ARCPORT_HAVE_SDL
@@ -7295,6 +7794,7 @@ static void game_session_free(arc_game_session *gs)
      * (game_items_clear_pack_state -> game_items_world_init) leaked here
      * under ASan/LSan. Idempotent, NULL-safe. */
     game_items_world_free(gs);
+    arc_inv_autoequip_free(&gs->autoequip_rules);
     if (gs->quest_mes) arc_mes_free(gs->quest_mes);
     if (gs->item_mes) arc_mes_free(gs->item_mes);
     if (gs->gamedesc_mes) arc_mes_free(gs->gamedesc_mes);
@@ -7362,11 +7862,25 @@ static void game_render_frontend(arc_game_session *gs, arc_ui_hud *hud,
                 fi = bi.frame_count - 1u;
             }
 #if ARCPORT_HAVE_SDL
-            (void)arc_main_bik_splash_compose(gs->splash_bik_player, gs->splash_bik,
-                                              fi, surf->px, surf->w, surf->h);
+            int splash_rc = arc_main_bik_splash_compose(gs->splash_bik_player,
+                                                        gs->splash_bik, fi,
+                                                        surf->px, surf->w, surf->h);
+            if (splash_rc == 0) {
+                gs->splash_bik_rendered_frame = fi;
+                gs->splash_bik_rendered_any = 1;
+            } else if (splash_rc < 0) {
+                gs->splash_bik_failed_frame = fi;
+                gs->splash_bik_failed_any = 1;
+            }
 #else
-            (void)arc_bik_render_frame_argb(gs->splash_bik, fi,
-                                            surf->px, surf->w, surf->h, surf->w);
+            if (arc_bik_render_frame_argb(gs->splash_bik, fi,
+                                          surf->px, surf->w, surf->h, surf->w) == ARC_FMT_OK) {
+                gs->splash_bik_rendered_frame = fi;
+                gs->splash_bik_rendered_any = 1;
+            } else {
+                gs->splash_bik_failed_frame = fi;
+                gs->splash_bik_failed_any = 1;
+            }
 #endif
             surf->dx0 = 0; surf->dy0 = 0; surf->dx1 = surf->w; surf->dy1 = surf->h;
             arc_ui_hud_draw_text_centered(hud, surf,
@@ -8081,7 +8595,7 @@ static void game_adjust_char_point(real_map_window_state *st, int row, int delta
                                          &hm->hp, &hm->max_hp,
                                          &hm->fatigue, &hm->max_fatigue);
         hm->pc_speed  = hm->pc_stats[2];
-        hm->pc_max_wt = hm->pc_stats[0] * 500;
+        hm->pc_max_wt = game_pc_carry_capacity(&st->game, hm);
         game_recalc_pc_equipment_stats(&st->game, hm, NULL);
         if (st->game.screen == ARC_GAME_CHAR_EDIT && (row == 3 || row == 7)) {
             int be = hm->pc_stats[3] > 0 ? hm->pc_stats[3] : 8;
@@ -8350,15 +8864,16 @@ static void game_activate_menu_item(real_map_window_state *st)
                 gs->new_game_cursor = 0;
             }
         } else if (gs->sp_cursor == 3) {
-            if (gs->splash_bik_path && st->clk.source == arc_time_monotonic_ms) {
-                size_t len = 0u;
-                void *raw = arc_vfs_read(gs->vfs_borrowed, gs->splash_bik_path, &len, NULL, 0);
-                if (raw) gs->splash_bik_player = arc_bik_player_open_mem(raw, len, 44100);
-                free(raw);
-            }
-            gs->screen = ARC_GAME_SPLASH;
+            int live_ok = st->clk.source == arc_time_monotonic_ms;
+            game_splash_stop(gs);
             gs->splash_ticks = 0;
-            gs->splash_bik_frame = 0;
+            gs->splash_bik_rendered_frame = 0u;
+            gs->splash_bik_rendered_any = 0;
+            gs->splash_bik_failed_frame = 0u;
+            gs->splash_bik_failed_any = 0;
+            if (!game_splash_load_index(gs, gs->vfs_borrowed, 2, live_ok))
+                (void)game_splash_load_index(gs, gs->vfs_borrowed, 0, live_ok);
+            gs->screen = ARC_GAME_SPLASH;
         } else if (gs->sp_cursor == 4) {
             gs->screen = ARC_GAME_MAIN_MENU;
         }
@@ -8504,14 +9019,24 @@ static void game_use_inventory_item(real_map_window_state *st, int idx)
         else if (wc == GAME_WCLASS_THROWING) nib = 2u;
         else if (gf.weapon_dmg_max > 0 && gf.weapon_dmg_max <= 6) nib = 2u;
         else if (gf.weapon_dmg_max > 12) nib = 3u;
-        st->rms_vfs.rms.p1_base_aid = (st->rms_vfs.rms.p1_base_aid & ~0xFu) | nib;
         uint32_t new_uid = gs->inv_uids[idx];
-        gs->eq_weapon_uid = new_uid;   /* identity, not the name */
-        if (gs->eq_weapon_hp_uid != new_uid || gs->eq_weapon_max_hp != gf.hp_pts) {
-            gs->eq_weapon_hp_uid = new_uid;
-            gs->eq_weapon_hp = gf.hp_pts;
-            gs->eq_weapon_max_hp = gf.hp_pts;
+        if (new_uid == 0 || !game_inv_wield_uid_slot(gs, new_uid, 0)) {
+            snprintf(gs->status_buf, sizeof gs->status_buf, "Cannot equip %s.", item);
+            hm->status_line = gs->status_buf;
+            return;
         }
+        game_equipment_slot slots[9];
+        game_equipment_slots(gs, hm, slots);
+        for (int e = 1; e < 9; e++) {
+            if (*slots[e].uid == new_uid) {
+                *slots[e].name = NULL; *slots[e].uid = 0; slots[e].buf[0] = '\0';
+                *slots[e].art = (arc_ui_art_slice){ NULL, 0, 0 };
+                game_recalc_pc_equipment_stats(gs, hm, NULL);
+            }
+        }
+        st->rms_vfs.rms.p1_base_aid = (st->rms_vfs.rms.p1_base_aid & ~0xFu) | nib;
+        gs->eq_weapon_uid = new_uid;   /* identity, not the name */
+        game_weapon_sync_hp(gs, new_uid, gf.hp_pts);
         hm->eq_weapon = item;
         if (gf.has_weapon_stats && gf.weapon_dmg_max >= gf.weapon_dmg_min) {
             snprintf(gs->status_buf, sizeof gs->status_buf,
@@ -8529,8 +9054,35 @@ static void game_use_inventory_item(real_map_window_state *st, int idx)
         uint32_t cov = (gf.item_inv_aid >> 14) & 7u;
         uint32_t sub = (gf.item_inv_aid >> 6) & 0xFu;
         uint32_t uid = gs->inv_uids[idx];
+        int slot_idx = 1;
+        if (cov == 1u) slot_idx = 7;
+        else if (cov == 2u) slot_idx = 5;
+        else if (cov == 3u) slot_idx = 6;
+        else if (cov == 4u) slot_idx = 2;
+        else if (cov == 5u) {
+            if (uid != 0 && gs->eq_ring2_uid == uid) slot_idx = 4;
+            else if (!hm->eq_ring || hm->eq_ring == item ||
+                     (uid && gs->eq_ring_uid == uid)) slot_idx = 3;
+            else slot_idx = 4;
+        } else if (cov == 6u) slot_idx = 8;
+        if (uid == 0 || !game_inv_wield_uid_slot(gs, uid, slot_idx)) {
+            snprintf(gs->status_buf, sizeof gs->status_buf, "Cannot equip %s.", item);
+            hm->status_line = gs->status_buf;
+            return;
+        }
+        if (uid != 0) {
+            game_equipment_slot slots[9];
+            game_equipment_slots(gs, hm, slots);
+            for (int e = 0; e < 9; e++) {
+                if (e != slot_idx && *slots[e].uid == uid) {
+                    *slots[e].name = NULL; *slots[e].uid = 0; slots[e].buf[0] = '\0';
+                    *slots[e].art = (arc_ui_art_slice){ NULL, 0, 0 };
+                }
+            }
+        }
         const char *slot_lbl = "torso";
         if (cov == 1u) {
+            slot_idx = 7;
             gs->eq_shield_uid = uid;
             hm->eq_shield = item;
             slot_lbl = "off-hand";
@@ -8544,29 +9096,39 @@ static void game_use_inventory_item(real_map_window_state *st, int idx)
                 }
             }
         } else if (cov == 2u) {
+            slot_idx = 5;
             gs->eq_helmet_uid = uid;
             hm->eq_helmet = item;
             slot_lbl = "head";
         } else if (cov == 3u) {
+            slot_idx = 6;
             gs->eq_gauntlet_uid = uid;
             hm->eq_gauntlet = item;
             slot_lbl = "hands";
         } else if (cov == 4u) {
+            slot_idx = 2;
             gs->eq_boots_uid = uid;
             hm->eq_boots = item;
             slot_lbl = "feet";
         } else if (cov == 5u) {
-            if (!hm->eq_ring || hm->eq_ring == item ||
+            if (slot_idx == 4) {
+                gs->eq_ring2_uid = uid;
+                hm->eq_ring2 = item;
+                slot_lbl = "right finger";
+            } else if (!hm->eq_ring || hm->eq_ring == item ||
                 (uid && gs->eq_ring_uid == uid)) {
+                slot_idx = 3;
                 gs->eq_ring_uid = uid;
                 hm->eq_ring = item;
                 slot_lbl = "left finger";
             } else {
+                slot_idx = 4;
                 gs->eq_ring2_uid = uid;
                 hm->eq_ring2 = item;
                 slot_lbl = "right finger";
             }
         } else if (cov == 6u) {
+            slot_idx = 8;
             gs->eq_neck_uid = uid;
             hm->eq_neck = item;
             slot_lbl = "neck";
@@ -9047,6 +9609,7 @@ static void game_take_loot_item(real_map_window_state *st, int take_all)
             uint32_t uid = gs->loot_uids[i];
             int ok;
             if (uid != 0) {
+                game_item_seed_fallback_weight(gs, uid, it);
                 ok = (game_item_to_pc(gs, uid, gs->inv_loot_h) == ARC_INV_OK);
             } else {
                 ok = (hm->inv_count < GAME_INV_CAP);
@@ -9057,6 +9620,7 @@ static void game_take_loot_item(real_map_window_state *st, int take_all)
             moved[i] = 1;
             taken++;
         }
+        if (taken > 0) game_auto_equip_pc(gs, hm, &st->rms_vfs.rms, 1);
         size_t k = 0;
         for (size_t i = 0; i < hm->loot_count && i < GAME_LOOT_CAP; i++) {
             if (moved[i]) continue;
@@ -9090,6 +9654,7 @@ static void game_take_loot_item(real_map_window_state *st, int take_all)
     if (!it) return;
     uint32_t uid = gs->loot_uids[idx];
     if (uid != 0) {
+        game_item_seed_fallback_weight(gs, uid, it);
         int rc = game_item_to_pc(gs, uid, gs->inv_loot_h);
         if (rc == ARC_INV_OK) game_sfx_fire(gs, ARC_SFX_ITEM, 0); /* ARC-15 */
         if (rc == ARC_INV_EFULL) {
@@ -9110,6 +9675,7 @@ static void game_take_loot_item(real_map_window_state *st, int take_all)
     char item_tmp[64];
     snprintf(item_tmp, sizeof item_tmp, "%s", it);
     game_inv_view_add(gs, hm, item_tmp, uid);
+    game_auto_equip_pc(gs, hm, &st->rms_vfs.rms, 1);
     game_loot_view_remove_at(gs, hm, (size_t)idx);
     snprintf(gs->status_buf, sizeof gs->status_buf, "Took %s.", item_tmp);
     hm->status_line = gs->status_buf;
@@ -9695,6 +10261,7 @@ static void game_travel_encounter_fight(real_map_window_state *st)
         if (slot < 0 || (size_t)slot >= ARC_GAME_MAX_MOBS) continue;
         gs->mob_hp[slot] = (int8_t)game_combat_mob_max_hp(gs,
                                                           roster[i].proto_num);
+        gs->mob_max_hp[slot] = 0;
         gs->mob_looted[slot] = 0;
         gs->mob_dyn[slot] = 1;         /* transient spawn: no map identity   */
         gs->mob_orig_aid[slot] = (int32_t)art; /* graphic ref (not an AI id) */
@@ -10870,7 +11437,7 @@ static void game_tick_live_world(real_map_window_state *st)
     }
 
     if (out_of_combat) {
-        int enc = game_pc_encumbrance_tier(hm);
+        int enc = game_pc_encumbrance_tier(gs, hm);
         int running_now = (gs->p1_gait == 1u && (gs->step_d1x != 0 || gs->step_d1y != 0));
         if (!running_now && (enc < 3 || gs->pc_unconscious) && hm->fatigue < hm->max_fatigue) {
             int32_t f_int = 2200 - hm->pc_stats[1] * 80;
@@ -12010,6 +12577,7 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
                 }
                 if (pc && gs->eq_weapon_uid != 0 && gs->eq_weapon_max_hp > 0) {
                     gs->eq_weapon_hp = pc->weapon_hp;
+                    game_weapon_save_hp(gs);
                 }
             }
             /* PC damage share, captured BEFORE the enemy phase so Virgil's
@@ -12032,6 +12600,7 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
                                            ARC_MT_FATE_CRIT_ATTACK);
                     if (pc && gs->eq_weapon_uid != 0 && gs->eq_weapon_max_hp > 0) {
                         gs->eq_weapon_hp = pc->weapon_hp;
+                        game_weapon_save_hp(gs);
                     }
                 }
             }
@@ -12296,6 +12865,7 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
                 }
                 if (pc && gs->eq_weapon_uid != 0 && gs->eq_weapon_max_hp > 0) {
                     gs->eq_weapon_hp = pc->weapon_hp;
+                    game_weapon_save_hp(gs);
                     if (!p2_turn && pc->weapon_hp <= 0) {
                         size_t cur_len = strlen(gs->status_buf);
                         if (cur_len + 17 < sizeof gs->status_buf) {
@@ -12324,6 +12894,7 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
                 hm->max_ap = pc->max_ap;
                 if (gs->eq_weapon_uid != 0 && gs->eq_weapon_max_hp > 0) {
                     gs->eq_weapon_hp = pc->weapon_hp;
+                    game_weapon_save_hp(gs);
                 }
             }
             arc_combat_actor *p2a = arc_combat_get_actor(cb, GAME_CB_P2_ID);
@@ -12452,6 +13023,7 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
         const char *drop_name = gs->ground_drops[best_gi].name;
         uint32_t uid = gs->ground_drops[best_gi].uid;
         int rc = hm->inv_count >= GAME_INV_CAP ? ARC_INV_EFULL : ARC_INV_OK;
+        if (rc == ARC_INV_OK && uid != 0) game_item_seed_fallback_weight(gs, uid, drop_name);
         if (rc == ARC_INV_OK && uid != 0) rc = game_item_to_pc(gs, uid, 0);
         if (rc == ARC_INV_EFULL) {
             snprintf(gs->status_buf, sizeof gs->status_buf,
@@ -12461,6 +13033,7 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
                      "Cannot pick up %s - it stays on the ground.", drop_name);
         } else {
             game_inv_view_add(gs, hm, drop_name, uid);
+            game_auto_equip_pc(gs, hm, &st->rms_vfs.rms, 1);
             gs->ground_drops[best_gi].active = 0;
             game_trigger_player_oneshot(st, use_p2 ? 2u : 1u, ARC_ANIM_KNEEL, 0u);
             snprintf(gs->status_buf, sizeof gs->status_buf,
@@ -12534,6 +13107,7 @@ static int game_interact_at_tile_ex(real_map_window_state *st, int target_tx, in
             game_trigger_player_oneshot(st, 1u, ARC_ANIM_USE, 0u);
             hm->pc_gold += gold_found;
             game_inv_view_add(gs, hm, loot, uid);
+            game_auto_equip_pc(gs, hm, &st->rms_vfs.rms, 1);
             snprintf(gs->status_buf, sizeof gs->status_buf,
                      "Searched chest/wreckage: Found %s and %d Gold!", loot, gold_found);
             hm->status_line = gs->status_buf;
@@ -12984,6 +13558,9 @@ static int game_handle_frontend_click(real_map_window_state *st, int x, int y)
     int lx = x - x_off;
 
     if (gs->screen == ARC_GAME_SPLASH) {
+#if ARCPORT_HAVE_SDL
+        game_splash_stop(gs);
+#endif
         gs->screen = ARC_GAME_MAIN_MENU;
         return 1;
     }
@@ -13872,6 +14449,12 @@ static void real_map_advance_live(real_map_window_state *st)
             st->act_q.len = 0;
             if (st->game.screen == ARC_GAME_SPLASH) {
                 st->game.splash_ticks++;
+#if ARCPORT_HAVE_SDL
+                if (st->game.splash_bik_player &&
+                    arc_bik_player_failed(st->game.splash_bik_player)) {
+                    game_splash_stop(&st->game);
+                }
+#endif
                 if (st->game.splash_bik) {
                     /* ARC-25: frame advance runs on the stateless AV-sync
                      * plan. Clock master is the wired Bink Audio stream
@@ -13937,13 +14520,47 @@ static void real_map_advance_live(real_map_window_state *st)
                                             (uint32_t)clk_ms, &av) ==
                             ARC_FMT_OK) {
                         st->game.splash_bik_frame = av.present_frame;
-                        if (av.done || st->game.splash_ticks > 36000u) {
-                            st->game.screen = ARC_GAME_MAIN_MENU;
+                        arc_bik_info bi;
+                        uint32_t target_frame = av.present_frame;
+                        if (arc_bik_get_info(st->game.splash_bik, &bi) == ARC_FMT_OK &&
+                            bi.frame_count > 0u && target_frame >= bi.frame_count) {
+                            target_frame = bi.frame_count - 1u;
+                        }
+                        int fallback_done = av.done &&
+                            ((st->game.splash_bik_rendered_any &&
+                              st->game.splash_bik_rendered_frame >= target_frame) ||
+                             (st->game.splash_bik_failed_any &&
+                              st->game.splash_bik_failed_frame >= target_frame));
+                        int movie_done =
+#if ARCPORT_HAVE_SDL
+                            (st->game.splash_bik_player
+                                ? (arc_bik_player_done(st->game.splash_bik_player) &&
+                                   arc_bik_player_presented(st->game.splash_bik_player))
+                                : fallback_done);
+#else
+                            fallback_done;
+#endif
+                        if (movie_done || st->game.splash_ticks > 36000u) {
+                            if (!game_splash_load_index(&st->game,
+                                    st->game.vfs_borrowed,
+                                    st->game.splash_bik_index + 1,
+                                    st->clk.source == arc_time_monotonic_ms)) {
+#if ARCPORT_HAVE_SDL
+                                game_splash_stop(&st->game);
+#endif
+                                st->game.screen = ARC_GAME_MAIN_MENU;
+                            }
                         }
                     } else if (st->game.splash_ticks > 90u) {
+#if ARCPORT_HAVE_SDL
+                        game_splash_stop(&st->game);
+#endif
                         st->game.screen = ARC_GAME_MAIN_MENU;
                     }
                 } else if (st->game.splash_ticks > 90u) {
+#if ARCPORT_HAVE_SDL
+                    game_splash_stop(&st->game);
+#endif
                     st->game.screen = ARC_GAME_MAIN_MENU;
                 }
             }
@@ -15073,7 +15690,7 @@ static void real_map_advance_live(real_map_window_state *st)
                 if (!st->ctl.has_target && !p1_direct) {
                     gs->p1_click_run = 0u;
                 }
-                int enc_tier = game_pc_encumbrance_tier(&st->hud_model);
+                int enc_tier = game_pc_encumbrance_tier(&st->game, &st->hud_model);
                 if (gs->p1_prowling && shift_held) {
                     gs->p1_prowling = 0u;
                 }
@@ -16944,6 +17561,9 @@ static void game_handle_key_or_pad(real_map_window_state *st, uint16_t k, int is
             return;
         }
         if (gs->screen == ARC_GAME_SPLASH) {
+#if ARCPORT_HAVE_SDL
+            game_splash_stop(gs);
+#endif
             gs->screen = ARC_GAME_MAIN_MENU;
             return;
         }
@@ -17206,6 +17826,7 @@ static void game_handle_key_or_pad(real_map_window_state *st, uint16_t k, int is
                     int32_t pid = 0;
                     int32_t vh = arc_inv_find_uid(bgs->invw, uid);
                     if (vh) pid = arc_inv_pro_id(bgs->invw, vh);
+                    game_item_seed_fallback_weight(bgs, uid, bname);
                     int rc = game_item_to_pc(bgs, uid, bgs->inv_bar_h);
                     if (rc != ARC_INV_OK) {
                         snprintf(bgs->status_buf, sizeof bgs->status_buf,
@@ -18341,6 +18962,7 @@ static void game_handle_key_or_pad(real_map_window_state *st, uint16_t k, int is
                                 if (roll != 2 && rank < 5 && gs->eq_weapon_max_hp > 1) gs->eq_weapon_max_hp--;
                                 gs->eq_weapon_hp += gain;
                                 if (gs->eq_weapon_hp > gs->eq_weapon_max_hp) gs->eq_weapon_hp = gs->eq_weapon_max_hp;
+                                game_weapon_save_hp(gs);
                                 if (fate_bit) (void)arc_mt_fate_take(&hm->fate_pending, ARC_MT_FATE_REPAIR_CRIT);
                                 arc_combat *cb = game_cb(gs);
                                 arc_combat_actor *pc = cb ? arc_combat_get_actor(cb, GAME_CB_PC_ID) : NULL;

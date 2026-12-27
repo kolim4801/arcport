@@ -9,6 +9,55 @@
 #define ARC_SESSION_CURSE_TRAILER_MAGIC 0x43555253u /* "CURS" */
 #define ARC_SESSION_MTEF_TRAILER_MAGIC 0x4D544546u /* "MTEF" */
 #define ARC_SESSION_MTMN_TRAILER_MAGIC 0x4D544D4Eu /* "MTMN" */
+#define ARC_SESSION_MOBX_TRAILER_MAGIC 0x58424F4Du /* "MOBX" */
+
+typedef struct {
+    int32_t tx, ty;
+    int32_t orig_tx, orig_ty;
+    int8_t max_hp;
+    uint32_t art_id, orig_aid, object_flags;
+    uint32_t lock_flags;
+    uint32_t object_type;
+    int32_t dialog_script_id;
+    int32_t proto_num;
+    uint8_t has_object_id;
+    uint8_t object_id_raw[24];
+} saved_mobx_t;
+
+static int oid_is_nonnull(const arc_pro_objectid *oid)
+{
+    if (!oid) return 0;
+    if (oid->oid_type != 0) return 1;
+    for (size_t i = 8u; i < 24u; ++i) if (oid->raw[i] != 0u) return 1;
+    return 0;
+}
+
+static size_t game_collect_dur_items(const arc_game_session *gs, arc_sav_wr *w)
+{
+    size_t n = 0;
+    const int32_t holders[] = { gs->inv_pc_h, gs->inv_loot_h, gs->inv_bar_h };
+    for (size_t hi = 0; hi < sizeof holders / sizeof holders[0]; ++hi) {
+        size_t count = gs->invw ? arc_inv_collection_count(gs->invw, holders[hi]) : 0;
+        for (size_t i = 0; i < count && n < 4096u; ++i) {
+            int32_t h = arc_inv_collection_at(gs->invw, holders[hi], i);
+            int32_t cur = 0, max = 0;
+            if (h && arc_inv_durability(gs->invw, h, &cur, &max) && max > 0) {
+                if (w) { sav_wr_u32(w, arc_inv_uid(gs->invw, h)); sav_wr_i32(w, cur); sav_wr_i32(w, max); }
+                n++;
+            }
+        }
+    }
+    for (size_t i = 0; i < ARC_GAME_MAX_GROUND_DROPS && n < 4096u; ++i) {
+        if (!gs->ground_drops[i].active || !gs->invw || !gs->ground_drops[i].uid) continue;
+        int32_t h = arc_inv_find_uid(gs->invw, gs->ground_drops[i].uid);
+        int32_t cur = 0, max = 0;
+        if (h && arc_inv_durability(gs->invw, h, &cur, &max) && max > 0) {
+            if (w) { sav_wr_u32(w, arc_inv_uid(gs->invw, h)); sav_wr_i32(w, cur); sav_wr_i32(w, max); }
+            n++;
+        }
+    }
+    return n;
+}
 
 static void game_close_all_modals(real_map_window_state *st)
 {
@@ -106,6 +155,7 @@ static void game_teleport_and_sync_world(real_map_window_state *st,
         memset(gs->vfx, 0, sizeof gs->vfx);
         for (size_t i = 0; i < ARC_GAME_MAX_MOBS; i++) {
             gs->mob_hp[i] = GAME_CB_MOB_HP_DEFAULT; /* ARC-03: named default, per-.pro below */
+            gs->mob_max_hp[i] = 0;
             gs->mob_looted[i] = 0;
             gs->mob_unlocked[i] = 0;
             gs->mob_pickpocketed[i] = 0;
@@ -186,6 +236,10 @@ static int game_save_slot(real_map_window_state *st, int slot_idx)
                     gs->dlg_lflag_ext_flags && gs->dlg_lflag_ext_vars)
                        ? (size_t)gs->dlg_lflag_ext_count : 0u;
     if (ext_n > ARC_GAME_DLG_LFLAG_EXT_MAX) ext_n = ARC_GAME_DLG_LFLAG_EXT_MAX;
+    size_t mobx_n = st->rms_vfs.mob_count < ARC_GAME_MAX_MOBS
+                        ? st->rms_vfs.mob_count : ARC_GAME_MAX_MOBS;
+    game_weapon_save_hp(gs);
+    size_t wep_n = game_collect_dur_items(gs, NULL);
     size_t drop_extra = 0u;
     for (size_t i = 0; i < ARC_GAME_MAX_GROUND_DROPS; i++) {
         if (!gs->ground_drops[i].active) continue;
@@ -202,7 +256,8 @@ static int game_save_slot(real_map_window_state *st, int slot_idx)
     }
     size_t buf_cap = 131072u + ext_n * 84u + drop_extra + 64u + ARC_GAME_MAX_MOBS +
                      8u + ARC_MT_MAX_CRITTERS * ARC_MT_MAX_EFFECTS * 20u +
-                     8u + (size_t)ARC_MT_MAX_CRITTERS * (size_t)ARC_MT_MAX_MAINTAINED * 72u;
+                     8u + (size_t)ARC_MT_MAX_CRITTERS * (size_t)ARC_MT_MAX_MAINTAINED * 72u +
+                     8u + mobx_n * 70u + 4u + wep_n * 12u;
     uint8_t *buf = (uint8_t *)calloc(1, buf_cap);
     if (!buf) return -1;
 
@@ -588,7 +643,14 @@ static int game_save_slot(real_map_window_state *st, int slot_idx)
             uint8_t mf = (uint8_t)((gs->mob_unlocked[i] & 1u) |
                                    ((gs->mob_pickpocketed[i] & 1u) << 1) |
                                    ((gs->mob_trap_spotted[i] & 1u) << 2) |
-                                   ((gs->mob_trap_disarmed[i] & 1u) << 3));
+                                   ((gs->mob_trap_disarmed[i] & 1u) << 3) |
+                                   ((st->rms_vfs.mob_meta[i].lock_flags & 1u) << 4) | 0x20u);
+            uint8_t open_bit = 0u;
+            if (st->rms_vfs.mob_meta[i].object_type == ARC_OBJ_TYPE_PORTAL)
+                open_bit = (st->rms_vfs.mob_meta[i].object_flags & ARC_OBJ_FLAG_NO_BLOCK) ? 0x40u : 0u;
+            else if (st->rms_vfs.mob_meta[i].object_type == ARC_OBJ_TYPE_CONTAINER)
+                open_bit = (st->rms_vfs.mob_meta[i].lock_flags & 2u) ? 0x40u : 0u;
+            mf |= open_bit | 0x80u;
             sav_wr_u8(&w, mf);
         }
     }
@@ -653,6 +715,28 @@ static int game_save_slot(real_map_window_state *st, int slot_idx)
                 for (uint32_t li = 0; li < 8u; li++) sav_wr_u32(&w, m->link_ids[li]);
             }
         }
+        sav_wr_u32(&w, ARC_SESSION_MOBX_TRAILER_MAGIC);
+        sav_wr_u32(&w, (uint32_t)mobx_n);
+        for (size_t i = 0; i < mobx_n; i++) {
+            sav_wr_i32(&w, st->rms_vfs.mob_meta[i].tx);
+            sav_wr_i32(&w, st->rms_vfs.mob_meta[i].ty);
+            sav_wr_u32(&w, st->rms_vfs.mob_meta[i].art_id);
+            sav_wr_u32(&w, gs->mob_orig_aid[i]);
+            sav_wr_u32(&w, st->rms_vfs.mob_meta[i].object_flags);
+            sav_wr_u32(&w, st->rms_vfs.mob_meta[i].lock_flags);
+            sav_wr_u32(&w, st->rms_vfs.mob_meta[i].object_type);
+            sav_wr_i32(&w, st->rms_vfs.mob_meta[i].dialog_script_id);
+            sav_wr_i32(&w, st->rms_vfs.mob_meta[i].proto_num);
+            sav_wr_u8(&w, (uint8_t)(st->rms_vfs.mob_meta[i].has_object_id &&
+                                     oid_is_nonnull(&st->rms_vfs.mob_meta[i].object_id)));
+            for (size_t j = 0; j < 24u; ++j)
+                sav_wr_u8(&w, st->rms_vfs.mob_meta[i].object_id.raw[j]);
+            sav_wr_i32(&w, gs->mob_orig_tx[i]);
+            sav_wr_i32(&w, gs->mob_orig_ty[i]);
+            sav_wr_u8(&w, (uint8_t)gs->mob_max_hp[i]);
+        }
+        sav_wr_u32(&w, (uint32_t)wep_n);
+        (void)game_collect_dur_items(gs, &w);
     }
 
     if (w.err) {
@@ -700,6 +784,8 @@ static int game_save_slot(real_map_window_state *st, int slot_idx)
     if (rc == ARC_SAVESTATE_OK) {
         rc = arc_savestate_put_file(&ss, "arcport_session.sav", buf, w.pos);
     }
+    if (rc == ARC_SAVESTATE_OK && gs->has_orig_save_base)
+        rc = arc_savestate_preserve_entries(&ss, &gs->orig_save_base);
     if (rc == ARC_SAVESTATE_OK) {
         rc = arc_savestate_write_slot_dir(&ss, &sreq, gs->save_dir, slot_name);
     }
@@ -763,6 +849,7 @@ static int game_map_dir_same(const char *a, const char *b)
 static int game_restore_original_state(real_map_window_state *st,
                                        const arc_savestate *ss,
                                        size_t *malformed_out,
+                                       size_t *applied_out, size_t *unmatched_out, size_t *skipped_out,
                                        arc_savestate_restore_plan *plan_out)
 {
     arc_game_session *gs = &st->game;
@@ -776,6 +863,9 @@ static int game_restore_original_state(real_map_window_state *st,
     if (malformed_out) {
         *malformed_out = 0;
     }
+    if (applied_out) *applied_out = 0;
+    if (unmatched_out) *unmatched_out = 0;
+    if (skipped_out) *skipped_out = 0;
     if (plan_out) {
         memset(plan_out, 0, sizeof *plan_out);
     }
@@ -794,7 +884,16 @@ static int game_restore_original_state(real_map_window_state *st,
     if (!map_dir[0] || !rms_vfs->loader) {
         return 0; /* no live scene to attach instances to */
     }
+    size_t md_count = 0, md_skipped = 0, applied = 0, unmatched = 0;
     size_t spawned = 0;
+    int32_t md_hp_pts[ARC_GAME_MAX_MOBS], md_hp_adj[ARC_GAME_MAX_MOBS], md_hp_dmg[ARC_GAME_MAX_MOBS];
+    int32_t md_hp_base[ARC_GAME_MAX_MOBS];
+    uint16_t md_hp_mask[ARC_GAME_MAX_MOBS];
+    memset(md_hp_pts, 0, sizeof md_hp_pts);
+    memset(md_hp_adj, 0, sizeof md_hp_adj);
+    memset(md_hp_dmg, 0, sizeof md_hp_dmg);
+    memset(md_hp_base, 0, sizeof md_hp_base);
+    memset(md_hp_mask, 0, sizeof md_hp_mask);
     for (size_t i = 0; i < ss->entry_count; i++) {
         const arc_savestate_entry *se = &ss->entries[i];
         if (se->tag != ARC_TFAI_FILE || !se->name || !se->payload) {
@@ -848,10 +947,12 @@ static int game_restore_original_state(real_map_window_state *st,
             if (idx < 0 || (size_t)idx >= ARC_GAME_MAX_MOBS) {
                 continue;
             }
-            /* Gameplay metadata through the same exported resolver the map
-             * loader uses (gate P2-2). dialog_script_id stays 0: that
-             * extractor is map-loader-internal — a defined degradation for
-             * restored instances (interactions use default NPC handling). */
+            rms_vfs->mob_meta[idx].object_id = o.object_id;
+            rms_vfs->mob_meta[idx].has_object_id = (uint8_t)oid_is_nonnull(&o.object_id);
+            /* Restore gameplay and dialogue metadata through the same
+             * exported resolvers the map loader uses (gate P2-2). */
+            rms_vfs->mob_meta[idx].dialog_script_id =
+                arc_map_extract_dialog_script_id(gs->protos_ref, &o, mdy_base, mdy_len);
             arc_map_gameplay_fields gp;
             if (arc_map_resolve_gameplay_fields(gs->protos_ref, &o,
                                                 mdy_base, mdy_len, &gp) == ARC_FMT_OK) {
@@ -860,21 +961,165 @@ static int game_restore_original_state(real_map_window_state *st,
                 if (gp.description_id > 0) {
                     rms_vfs->mob_meta[idx].name_id = gp.description_id;
                 }
+                rms_vfs->mob_meta[idx].lock_difficulty = gp.lock_difficulty;
+                rms_vfs->mob_meta[idx].key_id = gp.key_id;
+                rms_vfs->mob_meta[idx].reaction_base = gp.reaction_base;
             }
             gs->mob_orig_aid[idx] = fields.aid;
             gs->mob_orig_tx[idx]  = fields.tile_x;
             gs->mob_orig_ty[idx]  = fields.tile_y;
             gs->mob_ai_id[idx] = arc_campaign_mob_ai_id((uint32_t)idx); /* ARC-32 */
+            md_hp_base[idx] = game_combat_mob_max_hp(gs, proto_num);
+            md_hp_mask[idx] = 8u;
+            for (size_t pi = 0; pi < o.prop_count; ++pi) {
+                const arc_pro_prop *p = &o.props[pi];
+                if (!p->present || p->type != ARC_PRO_WT_INT32) continue;
+                if (p->bit == 26u) { md_hp_pts[idx] = p->v.i32; md_hp_mask[idx] |= 1u; }
+                else if (p->bit == 27u) { md_hp_adj[idx] = p->v.i32; md_hp_mask[idx] |= 2u; }
+                else if (p->bit == 28u) { md_hp_dmg[idx] = p->v.i32; md_hp_mask[idx] |= 4u; }
+                else if (p->bit == 64u && (o.object_type == 1u || o.object_type == 2u)) {
+                    rms_vfs->mob_meta[idx].lock_flags = (uint32_t)p->v.i32;
+                    gs->mob_unlocked[idx] = ((uint32_t)p->v.i32 & 1u) ? 0u : 1u;
+                }
+            }
+            int64_t base_hp = (md_hp_mask[idx] & 1u) ? (int64_t)md_hp_pts[idx] : (int64_t)md_hp_base[idx];
+            if (md_hp_mask[idx] & 2u) base_hp += (int64_t)md_hp_adj[idx];
+            gs->mob_max_hp[idx] = (int8_t)(base_hp < 1 ? 1 : base_hp > 127 ? 127 : base_hp);
             if (is_mob_initial_corpse(&rms_vfs->mob_meta[idx])) {
+                md_hp_mask[idx] |= 16u;
+                if ((rms_vfs->mob_meta[idx].object_flags & (ARC_OBJ_FLAG_EXTINCT | ARC_OBJ_FLAG_FLAT)) != 0u)
+                    md_hp_mask[idx] |= 256u;
+                uint32_t mdy_atype = rms_vfs->mob_meta[idx].art_id >> 28;
+                uint32_t mdy_anim = (rms_vfs->mob_meta[idx].art_id >> 6) & 0x1Fu;
+                if (rms_vfs->mob_meta[idx].object_type == ARC_OBJ_TYPE_NPC &&
+                    (mdy_atype == 2u || mdy_atype == 12u || mdy_atype == 13u) &&
+                    (mdy_anim == 7u || mdy_anim >= 12u))
+                    md_hp_mask[idx] |= 512u;
                 gs->mob_hp[idx] = 0; /* saved corpse stays a corpse (P2-3) */
-                set_mob_corpse_art(rms_vfs, idx);
+                set_mob_corpse_art(rms_vfs, (size_t)idx);
             } else {
-                gs->mob_hp[idx] = (int8_t)game_combat_mob_max_hp(gs, proto_num);
+                int64_t cur_hp = base_hp - ((md_hp_mask[idx] & 4u) ? (int64_t)md_hp_dmg[idx] : 0);
+                if (cur_hp > base_hp) cur_hp = base_hp;
+                if (cur_hp < 0) cur_hp = 0;
+                if (cur_hp > 127) cur_hp = 127;
+                gs->mob_hp[idx] = (int8_t)cur_hp;
+                if (cur_hp == 0 && (rms_vfs->mob_meta[idx].object_type == ARC_OBJ_TYPE_NPC ||
+                                    rms_vfs->mob_meta[idx].object_type == ARC_OBJ_TYPE_PC)) {
+                    if (!(rms_vfs->mob_meta[idx].object_flags & ARC_OBJ_FLAG_FLAT)) md_hp_mask[idx] |= 32u;
+                    set_mob_corpse_art(rms_vfs, (size_t)idx);
+                }
             }
             spawned++;
         }
         arc_save_mdy_free(mdy);
     }
+    arc_save_md_diff *diffs = calloc(ARC_SAVESTATE_MAX_MD_DIFFS, sizeof *diffs);
+    if (!diffs) {
+        if (skipped_out) *skipped_out = plan.md_records;
+        return (int)spawned;
+    }
+    if (arc_savestate_extract_md_diffs(ss, map_dir, diffs, ARC_SAVESTATE_MAX_MD_DIFFS,
+                                       &md_count, &md_skipped) != ARC_SAVESTATE_OK) {
+        free(diffs);
+        if (skipped_out) *skipped_out = plan.md_records;
+        return (int)spawned;
+    }
+    for (size_t i = 0; i < md_count; ++i) {
+        const arc_save_md_diff *d = &diffs[i];
+        int any_field = d->has_location || d->has_current_aid || d->has_object_flags ||
+                        d->has_hp_pts || d->has_hp_adj || d->has_hp_damage || d->has_lock_flags;
+        if (!any_field) { ++md_skipped; continue; }
+        size_t mi;
+        for (mi = 0; mi < rms_vfs->mob_count && mi < ARC_GAME_MAX_MOBS; ++mi) {
+            arc_map_mob_meta *m = &rms_vfs->mob_meta[mi];
+            if (!m->has_object_id || m->object_id.oid_type != d->object_id.oid_type ||
+                memcmp(m->object_id.raw + 8, d->object_id.raw + 8, 16) != 0) continue;
+            arc_scene_obj *o = &rms_vfs->mob_objs[mi];
+            if (!(md_hp_mask[mi] & 8u)) {
+                md_hp_base[mi] = gs->mob_max_hp[mi] > 0 ? gs->mob_max_hp[mi] : game_combat_mob_max_hp(gs, m->proto_num);
+                if (gs->mob_hp[mi] <= 0 && is_mob_initial_corpse(m)) md_hp_mask[mi] |= 16u;
+                md_hp_mask[mi] |= 8u;
+            }
+            md_hp_mask[mi] |= 64u;
+            if (d->has_location) { m->tx = o->tx = gs->mob_orig_tx[mi] = d->tile_x; m->ty = o->ty = gs->mob_orig_ty[mi] = d->tile_y; }
+            if (d->has_current_aid) { gs->mob_orig_aid[mi] = d->current_aid; m->art_id = o->art_id = d->current_aid; md_hp_mask[mi] |= 512u; }
+            if (d->has_object_flags) { md_hp_mask[mi] &= (uint16_t)~32u; md_hp_mask[mi] |= 256u; m->object_flags = d->object_flags; o->object_flags = d->object_flags | (o->object_flags & ARC_SCENE_OBJ_FLAG_BLEND_ADD); }
+            if (d->has_hp_pts) { md_hp_pts[mi] = d->hp_pts; md_hp_mask[mi] |= 1u; }
+            if (d->has_hp_adj) { md_hp_adj[mi] = d->hp_adj; md_hp_mask[mi] |= 2u; }
+            if (d->has_hp_damage) { md_hp_dmg[mi] = d->hp_damage; md_hp_mask[mi] |= (4u | 128u); }
+            if (d->has_lock_flags) { m->lock_flags = d->lock_flags; gs->mob_unlocked[mi] = (d->lock_flags & 1u) ? 0u : 1u; }
+            break;
+        }
+        if (mi < rms_vfs->mob_count && mi < ARC_GAME_MAX_MOBS) ++applied; else ++unmatched;
+    }
+    for (size_t mi = 0; mi < rms_vfs->mob_count && mi < ARC_GAME_MAX_MOBS; ++mi) {
+        if (!(md_hp_mask[mi] & 64u)) continue;
+        arc_map_mob_meta *m = &rms_vfs->mob_meta[mi];
+        arc_scene_obj *o = &rms_vfs->mob_objs[mi];
+        arc_map_mob_meta probe = *m;
+        if (gs->mob_orig_aid[mi]) probe.art_id = gs->mob_orig_aid[mi];
+        if (md_hp_mask[mi] & 32u) probe.object_flags &= ~ARC_OBJ_FLAG_FLAT;
+        int still_corpse = ((md_hp_mask[mi] & 16u) != 0u) && is_mob_initial_corpse(&probe);
+        int64_t base_hp = (md_hp_mask[mi] & 1u) ? (int64_t)md_hp_pts[mi] : (int64_t)md_hp_base[mi];
+        if (md_hp_mask[mi] & 2u) base_hp += (int64_t)md_hp_adj[mi];
+        if (md_hp_mask[mi] & 3u)
+            gs->mob_max_hp[mi] = (int8_t)(base_hp < 1 ? 1 : base_hp > 127 ? 127 : base_hp);
+        int explicit_corpse_flags = (md_hp_mask[mi] & 256u) &&
+            ((probe.object_flags & (ARC_OBJ_FLAG_EXTINCT | ARC_OBJ_FLAG_FLAT)) != 0u);
+        uint32_t probe_atype = probe.art_id >> 28;
+        uint32_t probe_anim = (probe.art_id >> 6) & 0x1Fu;
+        int explicit_corpse_art = (md_hp_mask[mi] & 512u) &&
+            (m->object_type == ARC_OBJ_TYPE_NPC) &&
+            (probe_atype == 2u || probe_atype == 12u || probe_atype == 13u) &&
+            (probe_anim == 7u || probe_anim >= 12u);
+        int explicit_corpse = (m->object_type == ARC_OBJ_TYPE_NPC || m->object_type == ARC_OBJ_TYPE_PC) &&
+            (explicit_corpse_flags || explicit_corpse_art);
+        if (explicit_corpse || (still_corpse && !(md_hp_mask[mi] & 128u))) {
+            gs->mob_hp[mi] = 0;
+            if (m->object_type == ARC_OBJ_TYPE_NPC || m->object_type == ARC_OBJ_TYPE_PC)
+                set_mob_corpse_art(rms_vfs, mi);
+        } else if (md_hp_mask[mi] & 7u) {
+            int64_t cur_hp = base_hp - ((md_hp_mask[mi] & 4u) ? (int64_t)md_hp_dmg[mi] : 0);
+            if (cur_hp > base_hp) cur_hp = base_hp;
+            if (cur_hp < 0) cur_hp = 0;
+            if (cur_hp > 127) cur_hp = 127;
+            gs->mob_hp[mi] = (int8_t)cur_hp;
+            if (cur_hp == 0 && (m->object_type == ARC_OBJ_TYPE_NPC || m->object_type == ARC_OBJ_TYPE_PC)) {
+                set_mob_corpse_art(rms_vfs, mi);
+            } else if (cur_hp > 0) {
+                if (md_hp_mask[mi] & 32u) {
+                    m->object_flags &= ~ARC_OBJ_FLAG_FLAT;
+                    o->object_flags &= ~ARC_OBJ_FLAG_FLAT;
+                }
+                if ((md_hp_mask[mi] & 16u) && !(md_hp_mask[mi] & 256u) &&
+                    (m->object_type == ARC_OBJ_TYPE_NPC || m->object_type == ARC_OBJ_TYPE_PC)) {
+                    m->object_flags &= ~(ARC_OBJ_FLAG_FLAT | ARC_OBJ_FLAG_EXTINCT);
+                    o->object_flags &= ~(ARC_OBJ_FLAG_FLAT | ARC_OBJ_FLAG_EXTINCT);
+                }
+                uint32_t aid = gs->mob_orig_aid[mi] ? gs->mob_orig_aid[mi] : m->art_id;
+                if ((md_hp_mask[mi] & 16u) && !(md_hp_mask[mi] & 512u) &&
+                    (m->object_type == ARC_OBJ_TYPE_NPC || m->object_type == ARC_OBJ_TYPE_PC)) {
+                    uint32_t atype = aid >> 28;
+                    uint32_t anim = (aid >> 6) & 0x1Fu;
+                    if ((atype == 2u || atype == 12u || atype == 13u) && (anim == 7u || anim >= 12u)) {
+                        uint32_t rot = (aid >> 11) & 0x7u;
+                        aid = (aid & ~0x0007FFC0u) | (rot << 11);
+                    }
+                }
+                if (aid) {
+                    gs->mob_orig_aid[mi] = aid;
+                    m->art_id = o->art_id = aid;
+                }
+            }
+        } else if (gs->mob_hp[mi] <= 0 &&
+                   (m->object_type == ARC_OBJ_TYPE_NPC || m->object_type == ARC_OBJ_TYPE_PC)) {
+            set_mob_corpse_art(rms_vfs, mi);
+        }
+    }
+    free(diffs);
+    if (applied_out) *applied_out = applied;
+    if (unmatched_out) *unmatched_out = unmatched;
+    if (skipped_out) *skipped_out = md_skipped;
     return (int)spawned;
 }
 
@@ -1184,6 +1429,24 @@ static int game_validate_mtef_trailer(const uint8_t *buf, size_t len, size_t pos
             ok = game_read_mtmn_entries(&r, tmp);
         }
     }
+    if (ok && r.pos < r.len) {
+        if (r.len - r.pos < 8u ||
+            sav_rd_u32(&r) != ARC_SESSION_MOBX_TRAILER_MAGIC) {
+            ok = 0;
+        } else {
+            uint32_t mc = sav_rd_u32(&r);
+            if (r.err || mc > ARC_GAME_MAX_MOBS ||
+                (size_t)mc * 70u > r.len - r.pos) {
+                ok = 0;
+            } else {
+                r.pos += (size_t)mc * 70u;
+                uint32_t wn = sav_rd_u32(&r);
+                if (r.err || wn > 4096u ||
+                    (size_t)wn * 12u != r.len - r.pos) ok = 0;
+                else r.pos += (size_t)wn * 12u;
+            }
+        }
+    }
     free(tmp);
     return ok;
 }
@@ -1324,7 +1587,10 @@ static int game_load_slot(real_map_window_state *st, int slot_idx)
     arc_savestate ss;
     arc_savestate_init(&ss);
     arc_quest_store *tmp_quests = (arc_quest_store *)calloc(1, sizeof *tmp_quests);
-    if (!tmp_quests) {
+    saved_mobx_t *saved_mobx = (saved_mobx_t *)calloc(ARC_GAME_MAX_MOBS, sizeof *saved_mobx);
+    if (!tmp_quests || !saved_mobx) {
+        free(tmp_quests);
+        free(saved_mobx);
         arc_savestate_free(&ss);
         return -1;
     }
@@ -1338,6 +1604,7 @@ static int game_load_slot(real_map_window_state *st, int slot_idx)
     int rc = arc_savestate_read_slot_dir(&ss, gs->save_dir, slot_name, &lreq);
     if (rc != ARC_SAVESTATE_OK) {
         free(tmp_quests);
+        free(saved_mobx);
         snprintf(gs->status_buf, sizeof gs->status_buf,
                  "Load Slot %d failed (%d).", slot_idx + 1, rc);
         hm->status_line = gs->status_buf;
@@ -1356,6 +1623,7 @@ static int game_load_slot(real_map_window_state *st, int slot_idx)
     if (has_sidecar && !game_validate_sidecar_core(pre_sc, pre_sc_len)) {
         game_inv_stage_free(&pre_inv);
         free(tmp_quests);
+        free(saved_mobx);
         arc_savestate_free(&ss);
         return -1;
     }
@@ -1365,6 +1633,7 @@ static int game_load_slot(real_map_window_state *st, int slot_idx)
                                     &pre_drp_start, &pre_drp_end) < 0) {
         game_inv_stage_free(&pre_inv);
         free(tmp_quests);
+        free(saved_mobx);
         snprintf(gs->status_buf, sizeof gs->status_buf,
                  "Load Slot %d failed: could not restore dropped items.", slot_idx + 1);
         hm->status_line = gs->status_buf;
@@ -1372,6 +1641,35 @@ static int game_load_slot(real_map_window_state *st, int slot_idx)
         return -1;
     }
 
+    int keep_orig_base = ss.has_guid_dat;
+    for (size_t i = 0; !keep_orig_base && i < ss.entry_count; ++i) {
+        const arc_savestate_entry *se = &ss.entries[i];
+        if (se->tag == ARC_TFAI_DIR) { keep_orig_base = 1; continue; }
+        if (se->tag != ARC_TFAI_FILE || !se->name) continue;
+        const char *base = se->name;
+        const char *slash = strrchr(base, '/');
+        const char *backslash = strrchr(base, '\\');
+        if (slash && slash + 1 > base) base = slash + 1;
+        if (backslash && backslash + 1 > base) base = backslash + 1;
+        if (strcasecmp(base, "arcport_session.sav") != 0 &&
+            strcasecmp(base, "coop.sav") != 0 &&
+            strcasecmp(base, "data2.sav") != 0) keep_orig_base = 1;
+    }
+    arc_savestate new_base;
+    if (keep_orig_base) {
+        arc_savestate_init(&new_base);
+        rc = arc_savestate_preserve_entries(&new_base, &ss);
+        if (rc != ARC_SAVESTATE_OK) {
+            game_free_prestaged_drops(gs, pre_drops, pre_drop_n);
+            game_inv_stage_free(&pre_inv); free(tmp_quests); free(saved_mobx); arc_savestate_free(&ss);
+            arc_savestate_free(&new_base); return -1;
+        }
+    }
+    if (gs->has_orig_save_base) arc_savestate_free(&gs->orig_save_base);
+    gs->has_orig_save_base = 0;
+    if (keep_orig_base) {
+        gs->orig_save_base = new_base; gs->has_orig_save_base = 1;
+    }
     gs->camp.quests = *tmp_quests;
     free(tmp_quests);
 
@@ -1455,6 +1753,8 @@ static int game_load_slot(real_map_window_state *st, int slot_idx)
     size_t saved_mob_count = 0;
     uint8_t *saved_mob_flags = NULL;
     size_t saved_mob_flags_n = 0;
+    size_t saved_mobx_n = 0;
+    int has_saved_mobx = 0;
     uint8_t saved_pc_unconscious = 0u;
 
     const uint8_t *sidecar = NULL;
@@ -1650,6 +1950,7 @@ static int game_load_slot(real_map_window_state *st, int slot_idx)
             if (r.err) {
                 free(saved_hp);
                 free(saved_looted);
+                free(saved_mobx);
                 if (pre_drop_n > 0) game_free_prestaged_drops(gs, pre_drops, pre_drop_n);
                 game_inv_stage_free(&pre_inv);
                 arc_savestate_free(&ss);
@@ -1871,6 +2172,9 @@ static int game_load_slot(real_map_window_state *st, int slot_idx)
                             arc_inv_pro_id(gs->invw, eh), &egf) ==
                             ARC_FMT_OK &&
                         egf.object_type == ARC_OBJ_TYPE_WEAPON) {
+#if ARCPORT_HAVE_SDL
+                        if (game_inv_wield_uid_slot(gs, gs->inv_uids[eq_slot], 0)) {
+#endif
                         gs->eq_weapon_uid = gs->inv_uids[eq_slot];
                         if (hm->inv_items[eq_slot]) {
                             snprintf(gs->eq_weapon_buf,
@@ -1878,6 +2182,9 @@ static int game_load_slot(real_map_window_state *st, int slot_idx)
                                      hm->inv_items[eq_slot]);
                             hm->eq_weapon = gs->eq_weapon_buf;
                         }
+#if ARCPORT_HAVE_SDL
+                        }
+#endif
                     }
                 }
             }
@@ -2123,6 +2430,15 @@ static int game_load_slot(real_map_window_state *st, int slot_idx)
                     }
                 }
             }
+#if ARCPORT_HAVE_SDL
+            for (int e = 0; e < 9; e++) {
+                if (*slots[e].uid && !game_inv_wield_uid_slot(gs, *slots[e].uid, e)) {
+                    *slots[e].uid = 0;
+                    *slots[e].name = NULL;
+                    slots[e].buf[0] = '\0';
+                }
+            }
+#endif
             int drp_trailer_ok = 0;
             if (eq9_trailer_ok && pre_has_drp && !r.err &&
                 r.pos == pre_drp_start && pre_drp_end <= (size_t)r.len) {
@@ -2167,6 +2483,7 @@ static int game_load_slot(real_map_window_state *st, int slot_idx)
                         gs->eq_weapon_hp_uid = wuid;
                         gs->eq_weapon_max_hp = wmax;
                         gs->eq_weapon_hp = (whp < 0) ? 0 : (whp > wmax ? wmax : whp);
+                        game_weapon_save_hp(gs);
                     }
                     gs->p1_called_shot = (uint8_t)(cflags & 3u);
                     gs->p1_prowling = (uint8_t)((cflags >> 8) & 1u);
@@ -2232,8 +2549,59 @@ static int game_load_slot(real_map_window_state *st, int slot_idx)
                                         (void)sav_rd_u32(&mtef); /* Validated MTMN magic. */
                                         (void)game_read_mtmn_entries(&mtef, &gs->camp.mt_state);
                                     }
-                                    mtef_restored = 1;
-                                    r = mtef;
+                                    if (!mtef.err && mtef.len - mtef.pos >= 8u &&
+                                        sav_rd_u32(&mtef) == ARC_SESSION_MOBX_TRAILER_MAGIC) {
+                                        uint32_t mc = sav_rd_u32(&mtef);
+                                        if (!mtef.err && mc <= ARC_GAME_MAX_MOBS &&
+                                            (size_t)mc * 70u <= mtef.len - mtef.pos) {
+                                            if (mc > 0u) memset(saved_mobx, 0, (size_t)mc * sizeof *saved_mobx);
+                                            if (mc <= ARC_GAME_MAX_MOBS) {
+                                                has_saved_mobx = 1;
+                                                saved_mobx_n = (size_t)mc;
+                                                for (uint32_t i = 0; i < mc; i++) {
+                                                    saved_mobx[i].tx = sav_rd_i32(&mtef);
+                                                    saved_mobx[i].ty = sav_rd_i32(&mtef);
+                                                    saved_mobx[i].art_id = sav_rd_u32(&mtef);
+                                                    saved_mobx[i].orig_aid = sav_rd_u32(&mtef);
+                                                    saved_mobx[i].object_flags = sav_rd_u32(&mtef);
+                                                    saved_mobx[i].lock_flags = sav_rd_u32(&mtef);
+                                                    saved_mobx[i].object_type = sav_rd_u32(&mtef);
+                                                    saved_mobx[i].dialog_script_id = sav_rd_i32(&mtef);
+                                                    saved_mobx[i].proto_num = sav_rd_i32(&mtef);
+                                                    saved_mobx[i].has_object_id = sav_rd_u8(&mtef);
+                                                    for (size_t j = 0; j < 24u; ++j)
+                                                        saved_mobx[i].object_id_raw[j] = sav_rd_u8(&mtef);
+                                                    saved_mobx[i].orig_tx = sav_rd_i32(&mtef);
+                                                    saved_mobx[i].orig_ty = sav_rd_i32(&mtef);
+                                                    saved_mobx[i].max_hp = (int8_t)sav_rd_u8(&mtef);
+                                                }
+                                                uint32_t wn = sav_rd_u32(&mtef);
+                                                if (!mtef.err && wn <= 4096u) {
+                                                    for (uint32_t k = 0; !mtef.err && k < wn; k++) {
+                                                        uint32_t uid = sav_rd_u32(&mtef);
+                                                        int32_t cur = sav_rd_i32(&mtef);
+                                                        int32_t max = sav_rd_i32(&mtef);
+                                                        int32_t wh = gs->invw ? arc_inv_find_uid(gs->invw, uid) : 0;
+                                                        if (wh && max > 0) {
+                                                            (void)arc_inv_set_durability(gs->invw, wh, cur, max);
+                                                            if (cur <= 0)
+                                                                (void)arc_inv_set_flags(gs->invw, wh,
+                                                                    arc_inv_flags(gs->invw, wh) | ARC_IF_BROKEN);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (!mtef.err) {
+                                        mtef_restored = 1;
+                                        r = mtef;
+                                    } else {
+                                        free(saved_mobx);
+                                        saved_mobx = NULL;
+                                        saved_mobx_n = 0;
+                                        has_saved_mobx = 0;
+                                    }
                                 }
                             }
                         }
@@ -2371,9 +2739,9 @@ static int game_load_slot(real_map_window_state *st, int slot_idx)
 
     game_teleport_and_sync_world(st, ctx, cty, p1x, p1y, p2x, p2y,
                                  p1_rot, p2_rot, skip_mob_active,
-                                 saved_hp, saved_looted, saved_mob_count);
-    free(saved_hp);
-    free(saved_looted);
+                                 has_saved_mobx ? NULL : saved_hp,
+                                 has_saved_mobx ? NULL : saved_looted,
+                                 saved_mob_count);
     gs->pc_unconscious = saved_pc_unconscious;
     hm->pc_unconscious = (int)saved_pc_unconscious;
     hm->show_follower_hud = (st->coop || gs->virgil_joined) ? 1 : 0;
@@ -2411,21 +2779,6 @@ static int game_load_slot(real_map_window_state *st, int slot_idx)
         rms->p2_anim = ARC_ANIM_IDLE;
         rms->p2_frame = 0u;
     }
-    if (saved_mob_flags) {
-        size_t lim = st->rms_vfs.mob_count < saved_mob_flags_n
-                         ? st->rms_vfs.mob_count : saved_mob_flags_n;
-        if (lim > ARC_GAME_MAX_MOBS) lim = ARC_GAME_MAX_MOBS;
-        for (size_t mi = 0; mi < lim; mi++) {
-            uint8_t mf = saved_mob_flags[mi];
-            gs->mob_unlocked[mi]      = (mf & 1u) ? 1u : 0u;
-            gs->mob_pickpocketed[mi]  = (mf & 2u) ? 1u : 0u;
-            gs->mob_trap_spotted[mi]  = (mf & 4u) ? 1u : 0u;
-            gs->mob_trap_disarmed[mi] = (mf & 8u) ? 1u : 0u;
-        }
-        free(saved_mob_flags);
-        saved_mob_flags = NULL;
-    }
-
     /* ARC-12/ARC-23: original slots (no arcport_session.sav sidecar)
      * additionally restore the saved dynamic instances of the loaded map
      * and REPORT every save part the port cannot verifiably apply (counts
@@ -2439,15 +2792,209 @@ static int game_load_slot(real_map_window_state *st, int slot_idx)
     if (arc23_note[0]) {
         snprintf(arc12_note, sizeof arc12_note, " | %s", arc23_note);
     }
-    if (original_save) {
-        arc_save_md_diff md_diffs[32]; size_t md_count = 0, md_skipped = 0;
-        (void)arc_savestate_extract_md_diffs(&ss, NULL, md_diffs, 32, &md_count, &md_skipped);
-        if (md_count || md_skipped) snprintf(arc12_note + strlen(arc12_note), sizeof arc12_note - strlen(arc12_note), "%smd_parsed=%lu skip=%lu", arc12_note[0] ? "; " : " | ", (unsigned long)md_count, (unsigned long)md_skipped);
-        size_t arc12_malformed = 0;
-        arc_savestate_restore_plan arc23_plan;
-        int arc12_restored = game_restore_original_state(st, &ss,
-                                                         &arc12_malformed,
-                                                         &arc23_plan);
+    size_t md_applied = 0, md_unmatched = 0, md_skipped = 0;
+    size_t arc12_malformed = 0;
+    arc_savestate_restore_plan arc23_plan;
+    memset(&arc23_plan, 0, sizeof arc23_plan);
+    int arc12_restored = 0;
+    size_t static_mob_n = st->rms_vfs.mob_count < ARC_GAME_MAX_MOBS ? st->rms_vfs.mob_count : ARC_GAME_MAX_MOBS;
+    size_t mobx_map[ARC_GAME_MAX_MOBS];
+    for (size_t k = 0; k < ARC_GAME_MAX_MOBS; ++k) mobx_map[k] = SIZE_MAX;
+    uint8_t mobx_matched[ARC_GAME_MAX_MOBS];
+    memset(mobx_matched, 0, sizeof mobx_matched);
+    uint8_t static_locked[ARC_GAME_MAX_MOBS];
+    for (size_t mi = 0; mi < static_mob_n; mi++) static_locked[mi] = (st->rms_vfs.mob_meta[mi].lock_flags & 1u) ? 1u : 0u;
+    if (original_save || gs->has_orig_save_base) {
+        arc12_restored = game_restore_original_state(st, &ss, &arc12_malformed,
+                                                     &md_applied, &md_unmatched, &md_skipped,
+                                                     &arc23_plan);
+    }
+    if (!original_save) {
+            for (size_t k = 0; has_saved_mobx && k < saved_mobx_n; ++k) {
+                size_t mi = 0;
+                if (saved_mobx[k].has_object_id) {
+                    int16_t saved_oid_type = (int16_t)((uint16_t)saved_mobx[k].object_id_raw[0] |
+                        ((uint16_t)saved_mobx[k].object_id_raw[1] << 8));
+                    for (; mi < st->rms_vfs.mob_count && mi < ARC_GAME_MAX_MOBS; ++mi) {
+                        if (mobx_matched[mi]) continue;
+                        arc_map_mob_meta *candidate = &st->rms_vfs.mob_meta[mi];
+                        if (candidate->has_object_id &&
+                            candidate->object_id.oid_type == saved_oid_type &&
+                            memcmp(candidate->object_id.raw + 8, saved_mobx[k].object_id_raw + 8, 16) == 0)
+                            break;
+                    }
+                    if (mi >= st->rms_vfs.mob_count || mi >= ARC_GAME_MAX_MOBS)
+                        mi = SIZE_MAX;
+                } else {
+                    mi = SIZE_MAX;
+                    size_t live_mob_n = st->rms_vfs.mob_count < ARC_GAME_MAX_MOBS
+                        ? st->rms_vfs.mob_count : ARC_GAME_MAX_MOBS;
+                    for (size_t pass = 0; pass < 3u && mi == SIZE_MAX; ++pass) {
+                        size_t first = pass == 0u ? k : pass == 1u ? 0u : static_mob_n;
+                        size_t limit = pass == 0u ? (k < live_mob_n ? k + 1u : 0u) :
+                            pass == 1u ? static_mob_n : live_mob_n;
+                        for (size_t cand = first; cand < limit; ++cand) {
+                            arc_map_mob_meta *candidate = &st->rms_vfs.mob_meta[cand];
+                            if (!mobx_matched[cand] && !candidate->has_object_id &&
+                                candidate->proto_num == saved_mobx[k].proto_num &&
+                                candidate->object_type == saved_mobx[k].object_type &&
+                                gs->mob_orig_tx[cand] == saved_mobx[k].orig_tx &&
+                                gs->mob_orig_ty[cand] == saved_mobx[k].orig_ty) {
+                                mi = cand;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (mi != SIZE_MAX) {
+                    mobx_map[k] = mi;
+                    mobx_matched[mi] = 1;
+                }
+            }
+            if (has_saved_mobx) {
+                size_t remap[ARC_GAME_MAX_MOBS];
+                for (size_t mi = 0; mi < static_mob_n; ++mi) remap[mi] = mi;
+                size_t out_n = static_mob_n;
+                for (size_t mi = static_mob_n; mi < st->rms_vfs.mob_count && mi < ARC_GAME_MAX_MOBS; ++mi) {
+                    if (!mobx_matched[mi]) {
+                        remap[mi] = SIZE_MAX;
+                        continue;
+                    }
+                    if (out_n != mi) {
+                        st->rms_vfs.mob_meta[out_n] = st->rms_vfs.mob_meta[mi];
+                        st->rms_vfs.mob_objs[out_n] = st->rms_vfs.mob_objs[mi];
+                        gs->mob_orig_aid[out_n] = gs->mob_orig_aid[mi];
+                        gs->mob_orig_tx[out_n] = gs->mob_orig_tx[mi];
+                        gs->mob_orig_ty[out_n] = gs->mob_orig_ty[mi];
+                        gs->mob_dyn[out_n] = gs->mob_dyn[mi];
+                        gs->mob_ai_id[out_n] = arc_campaign_mob_ai_id((uint32_t)out_n);
+                        gs->mob_hp[out_n] = gs->mob_hp[mi];
+                        gs->mob_max_hp[out_n] = gs->mob_max_hp[mi];
+                    }
+                    remap[mi] = out_n++;
+                }
+                st->rms_vfs.mob_count = out_n;
+                for (size_t k = 0; k < saved_mobx_n && k < ARC_GAME_MAX_MOBS; ++k)
+                    if (mobx_map[k] != SIZE_MAX) mobx_map[k] = remap[mobx_map[k]];
+            }
+            for (size_t k = 0; has_saved_mobx && k < saved_mobx_n; ++k) {
+                size_t mi = mobx_map[k];
+                if (mi == SIZE_MAX) {
+                    int idx = arc_real_map_vfs_scene_spawn_mob(&st->rms_vfs,
+                        saved_mobx[k].art_id, saved_mobx[k].tx, saved_mobx[k].ty,
+                        saved_mobx[k].object_type, saved_mobx[k].object_flags,
+                        saved_mobx[k].proto_num);
+                    if (idx < 0 || (size_t)idx >= ARC_GAME_MAX_MOBS) continue;
+                    mi = (size_t)idx;
+                    arc_map_mob_meta *spawned = &st->rms_vfs.mob_meta[mi];
+                    arc_map_gameplay_fields gp;
+                    memset(&gp, 0, sizeof gp);
+                    if (game_resolve_gameplay_fields(gs, saved_mobx[k].proto_num, &gp) == ARC_FMT_OK) {
+                        spawned->inven_source = gp.inven_source;
+                        spawned->retail_price_mult = gp.retail_price_mult;
+                        if (gp.description_id > 0) spawned->name_id = gp.description_id;
+                        spawned->lock_difficulty = gp.lock_difficulty;
+                        spawned->key_id = gp.key_id;
+                        spawned->reaction_base = gp.reaction_base;
+                    }
+                    gs->mob_max_hp[mi] = 0;
+                    spawned->has_object_id = saved_mobx[k].has_object_id;
+                    if (spawned->has_object_id) {
+                        memcpy(spawned->object_id.raw, saved_mobx[k].object_id_raw, 24);
+                        spawned->object_id.oid_type = (int16_t)((uint16_t)saved_mobx[k].object_id_raw[0] |
+                            ((uint16_t)saved_mobx[k].object_id_raw[1] << 8));
+                        spawned->has_object_id = (uint8_t)oid_is_nonnull(&spawned->object_id);
+                    }
+                    gs->mob_ai_id[mi] = arc_campaign_mob_ai_id((uint32_t)mi);
+                    gs->mob_dyn[mi] = 1u;
+                    mobx_map[k] = mi;
+                    mobx_matched[mi] = 1;
+                }
+                gs->mob_orig_tx[mi] = saved_mobx[k].orig_tx;
+                gs->mob_orig_ty[mi] = saved_mobx[k].orig_ty;
+                arc_scene_obj *o = &st->rms_vfs.mob_objs[mi];
+                arc_map_mob_meta *m = &st->rms_vfs.mob_meta[mi];
+                m->tx = o->tx = saved_mobx[k].tx;
+                m->ty = o->ty = saved_mobx[k].ty;
+                gs->mob_orig_aid[mi] = saved_mobx[k].orig_aid ? saved_mobx[k].orig_aid : saved_mobx[k].art_id;
+                gs->mob_max_hp[mi] = saved_mobx[k].max_hp;
+                m->art_id = o->art_id = saved_mobx[k].art_id;
+                m->object_flags = saved_mobx[k].object_flags;
+                m->lock_flags = saved_mobx[k].lock_flags;
+                m->dialog_script_id = saved_mobx[k].dialog_script_id;
+                o->object_flags = saved_mobx[k].object_flags |
+                                  (o->object_flags & ARC_SCENE_OBJ_FLAG_BLEND_ADD);
+            }
+            if (has_saved_mobx) {
+                for (size_t k = 0; k < saved_mobx_n && k < ARC_GAME_MAX_MOBS; ++k) {
+                    size_t mi = mobx_map[k];
+                    if (mi == SIZE_MAX || !saved_hp || k >= saved_mob_count) continue;
+                    gs->mob_hp[mi] = saved_hp[k];
+                    if (gs->mob_hp[mi] <= 0 && (st->rms_vfs.mob_meta[mi].object_type == ARC_OBJ_TYPE_NPC || st->rms_vfs.mob_meta[mi].object_type == ARC_OBJ_TYPE_PC)) set_mob_corpse_art(&st->rms_vfs, mi);
+                }
+            } else {
+                size_t hp_lim = saved_hp && saved_mob_count < st->rms_vfs.mob_count
+                                    ? saved_mob_count : st->rms_vfs.mob_count;
+                if (!saved_hp) hp_lim = 0;
+                if (hp_lim > ARC_GAME_MAX_MOBS) hp_lim = ARC_GAME_MAX_MOBS;
+                for (size_t mi = 0; mi < hp_lim; mi++) {
+                    gs->mob_hp[mi] = saved_hp[mi];
+                    if (gs->mob_hp[mi] <= 0 && (st->rms_vfs.mob_meta[mi].object_type == ARC_OBJ_TYPE_NPC || st->rms_vfs.mob_meta[mi].object_type == ARC_OBJ_TYPE_PC)) set_mob_corpse_art(&st->rms_vfs, mi);
+                    else if (gs->mob_hp[mi] > 0 && gs->mob_orig_aid[mi])
+                        st->rms_vfs.mob_meta[mi].art_id = st->rms_vfs.mob_objs[mi].art_id = gs->mob_orig_aid[mi];
+                }
+            }
+            if (skip_mob_active) sync_crash_passenger_corpses(gs, &st->rms_vfs);
+            size_t lim = has_saved_mobx ? saved_mobx_n : st->rms_vfs.mob_count;
+            if (lim > ARC_GAME_MAX_MOBS) lim = ARC_GAME_MAX_MOBS;
+            for (size_t k = 0; k < lim; k++) {
+                size_t mi = has_saved_mobx ? mobx_map[k] : k;
+                if (mi == SIZE_MAX || mi >= st->rms_vfs.mob_count || mi >= ARC_GAME_MAX_MOBS) continue;
+                if (saved_looted && k < saved_mob_count)
+                    gs->mob_looted[mi] = saved_looted[k];
+                if (!saved_mob_flags || k >= saved_mob_flags_n) continue;
+                uint8_t mf = saved_mob_flags[k];
+                if (has_saved_mobx) st->rms_vfs.mob_meta[mi].lock_flags = saved_mobx[k].lock_flags;
+                gs->mob_unlocked[mi]      = (mf & 1u) ? 1u : 0u;
+                gs->mob_pickpocketed[mi]  = (mf & 2u) ? 1u : 0u;
+                gs->mob_trap_spotted[mi]  = (mf & 4u) ? 1u : 0u;
+                gs->mob_trap_disarmed[mi] = (mf & 8u) ? 1u : 0u;
+                if (mf & 0x20u) {
+                    if (mf & 0x10u) st->rms_vfs.mob_meta[mi].lock_flags |= 1u;
+                    else st->rms_vfs.mob_meta[mi].lock_flags &= ~1u;
+                } else if (gs->mob_unlocked[mi]) { st->rms_vfs.mob_meta[mi].lock_flags &= ~1u; }
+                else if (mi < static_mob_n && static_locked[mi]) { st->rms_vfs.mob_meta[mi].lock_flags |= 1u; }
+                if (mf & 0x80u) {
+                    if (st->rms_vfs.mob_meta[mi].object_type == ARC_OBJ_TYPE_PORTAL) {
+                        if (mf & 0x40u) {
+                            st->rms_vfs.mob_meta[mi].object_flags |= ARC_OBJ_FLAG_NO_BLOCK;
+                            st->rms_vfs.mob_objs[mi].object_flags |= ARC_OBJ_FLAG_NO_BLOCK;
+                        } else {
+                            st->rms_vfs.mob_meta[mi].object_flags &= ~ARC_OBJ_FLAG_NO_BLOCK;
+                            st->rms_vfs.mob_objs[mi].object_flags &= ~ARC_OBJ_FLAG_NO_BLOCK;
+                        }
+                    } else if (st->rms_vfs.mob_meta[mi].object_type == ARC_OBJ_TYPE_CONTAINER) {
+                        if (mf & 0x40u) st->rms_vfs.mob_meta[mi].lock_flags |= 2u;
+                        else st->rms_vfs.mob_meta[mi].lock_flags &= ~2u;
+                    }
+                }
+            }
+    }
+    free(saved_hp);
+    saved_hp = NULL;
+    free(saved_looted);
+    saved_looted = NULL;
+    free(saved_mob_flags);
+    saved_mob_flags = NULL;
+    free(saved_mobx);
+    saved_mobx = NULL;
+    if (original_save || gs->has_orig_save_base) {
+        if (original_save) {
+        if (md_applied || md_unmatched || md_skipped) {
+            snprintf(arc12_note + strlen(arc12_note), sizeof arc12_note - strlen(arc12_note),
+                     "%smd applied=%lu unmatched=%lu skipped=%lu", arc12_note[0] ? "; " : " | ",
+                     (unsigned long)md_applied, (unsigned long)md_unmatched, (unsigned long)md_skipped);
+        }
         if (arc12_restored > 0 || arc12_malformed > 0) {
             snprintf(arc12_note + strlen(arc12_note),
                      sizeof arc12_note - strlen(arc12_note),
@@ -2471,7 +3018,12 @@ static int game_load_slot(real_map_window_state *st, int slot_idx)
                      arc23_plan.has_anim ? 1 : 0,
                      arc23_plan.mdy_tail_bytes > 0 ? 1 : 0);
         }
+        }
     }
+    free(saved_hp);
+    free(saved_looted);
+    free(saved_mob_flags);
+    free(saved_mobx);
 
     /* ARC-20 (r11): equipment identity is only as good as its PROOF —
      * re-validate at the COMMON tail (every load path passes here): a uid

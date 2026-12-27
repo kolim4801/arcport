@@ -24,6 +24,11 @@
 extern "C" {
 #endif
 
+int32_t arc_map_extract_dialog_script_id(arc_proto_registry *protos,
+                                         const arc_obj *obj,
+                                         const uint8_t *base,
+                                         size_t base_len);
+
 /* An enumerated map entry in the VFS. */
 typedef struct {
     char *map_dir; /* Normalized path e.g. "maps\\map0" (heap allocated) */

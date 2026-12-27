@@ -286,10 +286,10 @@ static int extract_inline_location(const arc_obj *obj, int32_t *tx_out, int32_t 
     return 0;
 }
 
-static int32_t extract_dialog_script_id(arc_proto_registry *protos,
-                                        const arc_obj *obj,
-                                        const uint8_t *base,
-                                        size_t base_len)
+int32_t arc_map_extract_dialog_script_id(arc_proto_registry *protos,
+                                         const arc_obj *obj,
+                                         const uint8_t *base,
+                                         size_t base_len)
 {
     arc_resolved_field rf;
     memset(&rf, 0, sizeof rf);
@@ -483,7 +483,7 @@ int arc_real_map_vfs_scene_load_mobs(arc_real_map_vfs_scene *s,
         mm->object_flags     = fields.object_flags;
         mm->proto_num        = 0;
         (void)arc_pro_objectid_proto_number(&mobj->proto_id, &mm->proto_num);
-        mm->dialog_script_id = extract_dialog_script_id(protos, mobj, mob_base, mob_base_len);
+        mm->dialog_script_id = arc_map_extract_dialog_script_id(protos, mobj, mob_base, mob_base_len);
         mm->name_id          = extract_name_id(protos, mobj, mob_base, mob_base_len, mm->proto_num);
         arc_map_gameplay_fields gp;
         if (arc_map_resolve_gameplay_fields(protos, mobj, mob_base, mob_base_len, &gp) == ARC_FMT_OK) {
