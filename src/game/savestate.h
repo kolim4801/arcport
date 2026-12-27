@@ -171,6 +171,8 @@ int arc_savestate_save(arc_savestate *st,
 
 void arc_savestate_gsi_free(arc_savestate_gsi *gsi);
 
+int arc_savestate_preserve_entries(arc_savestate *dst, const arc_savestate *src);
+
 int arc_savestate_put_file(arc_savestate *st,
                            const char *path_or_name,
                            const uint8_t *payload,
@@ -230,6 +232,8 @@ typedef struct {
     size_t   spawn_count;     /* descriptors for the ACTIVE map only          */
     size_t   mdy_mob_total;   /* clean mdy mob records across ALL saved maps  */
     size_t   mdy_tail_bytes;  /* opaque V2/unknown tail bytes (SV-MDY)        */
+    size_t   timeevent_bytes, anim_bytes;
+    int      mdy_tail_unknown, mdy_tail_residue;
     size_t   md_records;      /* framed mobile.md records (clean + bad)       */
     size_t   md_bad;          /* non-clean cases: bad object header/body      */
     int      has_timeevent;   /* raw scheduled-event payload present (§6.4)   */
@@ -256,6 +260,12 @@ typedef struct {
     size_t           prop_count;
     int32_t          tile_x;
     int32_t          tile_y;
+    uint32_t         current_aid; uint8_t has_current_aid;
+    uint32_t         object_flags; uint8_t has_object_flags;
+    int32_t          hp_pts; uint8_t has_hp_pts;
+    int32_t          hp_adj; uint8_t has_hp_adj;
+    int32_t          hp_damage; uint8_t has_hp_damage;
+    uint32_t         lock_flags; uint8_t has_lock_flags;
     uint8_t          has_location;
 } arc_save_md_diff;
 

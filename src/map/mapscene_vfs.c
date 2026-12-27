@@ -11,6 +11,14 @@
 #include "map/objfield.h"
 #include "map/proto.h"
 
+static int oid_is_nonnull(const arc_pro_objectid *oid)
+{
+    if (!oid) return 0;
+    if (oid->oid_type != 0) return 1;
+    for (size_t i = 8u; i < 24u; ++i) if (oid->raw[i] != 0u) return 1;
+    return 0;
+}
+
 static int cmp_vfs_entries(const void *a, const void *b)
 {
     const arc_map_vfs_entry *ea = (const arc_map_vfs_entry *)a;
@@ -466,6 +474,8 @@ int arc_real_map_vfs_scene_load_mobs(arc_real_map_vfs_scene *s,
         so->arrival_order = (uint32_t)idx;
 
         arc_map_mob_meta *mm = &s->mob_meta[idx];
+        mm->object_id = mobj->object_id;
+        mm->has_object_id = (uint8_t)oid_is_nonnull(&mobj->object_id);
         mm->tx               = fields.tile_x;
         mm->ty               = fields.tile_y;
         mm->art_id           = fields.aid;

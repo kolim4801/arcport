@@ -66,6 +66,21 @@ static void bpstr(tbuf *x, const char *s, size_t len)
         bput(x, s, len);
     }
 }
+
+static void put_min_gsi(tbuf *g)
+{
+    bi32(g, 0);
+    bpstr(g, "Arcanum", 7);
+    bpstr(g, "Hero", 4);
+    bi32(g, 1);
+    bi32(g, 1);
+    bi32(g, 0);
+    bi32(g, 0);
+    bi32(g, 1);
+    bi64(g, 0);
+    bi32(g, 1);
+    bpstr(g, "Test", 4);
+}
 static void bentry_file(tbuf *x, const char *name, int32_t sz)
 {
     bu32(x, ARC_TFAI_FILE);
@@ -97,6 +112,214 @@ static void put_obj_body_loc(tbuf *x, int32_t px, int32_t py)
     uint8_t bitmap[12] = { 0x02, 0 };
     bput(x, bitmap, 12);
     bu8(x, 1); bi32(x, px); bi32(x, py);
+}
+
+static void put_md_object(tbuf *x, uint32_t object_type, uint64_t low_bitmap,
+                          uint8_t high_bitmap, const int32_t *values)
+{
+    put_objectid(x, 1, 100);
+    put_objectid(x, 2, 0);
+    bu32(x, object_type);
+    bi16(x, 3);
+    uint8_t bits[12] = {0};
+    for (uint32_t bit = 0; bit < 64; ++bit) {
+        if (low_bitmap & (UINT64_C(1) << bit)) bits[bit / 8] |= (uint8_t)(1u << (bit % 8));
+    }
+    bits[8] = high_bitmap;
+    bput(x, bits, sizeof bits);
+    size_t vi = 0;
+    for (uint32_t bit = 0; bit < 64; ++bit) {
+        if (!(low_bitmap & (UINT64_C(1) << bit))) continue;
+        if (bit == 1) {
+            bu8(x, 1);
+            bi32(x, values[vi++]);
+            bi32(x, values[vi++]);
+        } else {
+            bi32(x, values[vi++]);
+        }
+    }
+    if (high_bitmap & 1u) bi32(x, values[vi]);
+}
+
+static void test_savestate_added_regressions(void)
+{
+    arc_savestate st;
+    arc_savestate_init(&st);
+    tbuf md = {0};
+    put_objectid(&md, 2, 0x1111);
+    bu32(&md, 0x77); bu32(&md, ARC_SAVE_MD_START);
+    const int32_t vals[] = { 123, 5, -3, 0x55, 87, 0x66 };
+    put_md_object(&md, 1, (UINT64_C(1) << 0) | (UINT64_C(1) << 1) |
+                  (UINT64_C(1) << 18) | (UINT64_C(1) << 26), 1u, vals);
+    bu32(&md, ARC_SAVE_MD_END);
+    put_objectid(&md, 2, 0x2222);
+    bu32(&md, 0x77); bu32(&md, ARC_SAVE_MD_START);
+    const int32_t loc_only[] = { 9, 10 };
+    put_md_object(&md, 0, UINT64_C(1) << 1, 0, loc_only);
+    bu32(&md, ARC_SAVE_MD_END);
+    tbuf tfai = {0}, tfaf = {0};
+    bentry_dir(&tfai, "modules"); bentry_dir(&tfai, "Arcanum");
+    bentry_dir(&tfai, "maps"); bentry_dir(&tfai, "Test");
+    bentry_file(&tfai, "mobile.md", (int32_t)md.n);
+    bentry_dirend(&tfai); bentry_dirend(&tfai); bentry_dirend(&tfai);
+    bentry_dirend(&tfai); bentry_eof(&tfai);
+    bput(&tfaf, md.b, md.n);
+    tbuf gsi = {0};
+    put_min_gsi(&gsi);
+    arc_savestate_load_req req = { .origin = ARC_SAVESTATE_P1,
+        .gsi_buf = gsi.b, .gsi_len = gsi.n,
+        .tfai_buf = tfai.b, .tfai_len = tfai.n,
+        .tfaf_buf = tfaf.b, .tfaf_len = tfaf.n, .force_single_player = 1 };
+    EXPECT(arc_savestate_load(&st, &req) == ARC_SAVESTATE_OK);
+    arc_save_md_diff diff[2];
+    memset(diff, 0, sizeof diff);
+    size_t count = 0;
+    EXPECT(arc_savestate_extract_md_diffs(&st, NULL, diff, 2, &count, NULL)
+        == ARC_SAVESTATE_OK);
+    EXPECT(count == 2 && diff[0].has_current_aid == 1 && diff[0].current_aid == 123);
+    EXPECT(diff[0].has_location == 1 && diff[0].tile_x == 5 && diff[0].tile_y == -3);
+    EXPECT(diff[0].has_object_flags == 1 && diff[0].object_flags == 0x55);
+    EXPECT(diff[0].has_hp_pts == 1 && diff[0].hp_pts == 87);
+    EXPECT(diff[0].has_lock_flags == 1 && diff[0].lock_flags == 0x66);
+    EXPECT(diff[1].has_location == 1 && diff[1].has_current_aid == 0 &&
+           diff[1].has_object_flags == 0 && diff[1].has_hp_pts == 0 &&
+           diff[1].has_lock_flags == 0);
+    free(md.b); free(tfai.b); free(tfaf.b); free(gsi.b);
+    arc_savestate_free(&st);
+
+    arc_savestate original, merged;
+    arc_savestate_init(&original);
+    arc_savestate_init(&merged);
+    const uint8_t fresh[] = { 0xF1, 0xF2 };
+    const uint8_t old_session[] = { 0x01 };
+    const uint8_t data[] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    const uint8_t mobile[] = { 4, 5, 6, 7 };
+    const uint8_t mdy[] = { 8, 9, 10, 11 };
+    const uint8_t te[] = { 12, 13 };
+    const uint8_t anim[] = { 14, 15, 16 };
+    const uint8_t guid[] = { 17, 18, 19, 20 };
+    tbuf original_tfai = {0}, original_tfaf = {0};
+    bentry_file(&original_tfai, "data.sav", (int32_t)sizeof data);
+    bentry_file(&original_tfai, "arcport_session.sav", (int32_t)sizeof old_session);
+    bentry_dir(&original_tfai, "modules"); bentry_dir(&original_tfai, "Arcanum");
+    bentry_dir(&original_tfai, "maps"); bentry_dir(&original_tfai, "Test");
+    bentry_file(&original_tfai, "mobile.md", (int32_t)sizeof mobile);
+    bentry_file(&original_tfai, "mobile.mdy", (int32_t)sizeof mdy);
+    bentry_file(&original_tfai, "TimeEvent.dat", (int32_t)sizeof te);
+    bentry_file(&original_tfai, "Anim.dat", (int32_t)sizeof anim);
+    bentry_dirend(&original_tfai); bentry_dirend(&original_tfai);
+    bentry_dirend(&original_tfai); bentry_dirend(&original_tfai);
+    bentry_eof(&original_tfai);
+    bput(&original_tfaf, data, sizeof data);
+    bput(&original_tfaf, old_session, sizeof old_session);
+    bput(&original_tfaf, mobile, sizeof mobile);
+    bput(&original_tfaf, mdy, sizeof mdy);
+    bput(&original_tfaf, te, sizeof te);
+    bput(&original_tfaf, anim, sizeof anim);
+    tbuf original_gsi = {0};
+    put_min_gsi(&original_gsi);
+    arc_savestate_load_req original_req = { .origin = ARC_SAVESTATE_P1,
+        .gsi_buf = original_gsi.b, .gsi_len = original_gsi.n,
+        .tfai_buf = original_tfai.b, .tfai_len = original_tfai.n,
+        .tfaf_buf = original_tfaf.b, .tfaf_len = original_tfaf.n,
+        .force_single_player = 1 };
+    EXPECT(arc_savestate_load(&original, &original_req) == ARC_SAVESTATE_OK);
+    free(original_tfai.b); free(original_tfaf.b); free(original_gsi.b);
+    original.guid_dat = malloc(sizeof guid);
+    EXPECT(original.guid_dat != NULL);
+    if (original.guid_dat) memcpy(original.guid_dat, guid, sizeof guid);
+    original.guid_dat_len = sizeof guid;
+    original.has_guid_dat = 1;
+    arc_savestate_restore_plan orig_plan;
+    EXPECT(arc_savestate_build_restore_plan(&original, NULL, &orig_plan) == ARC_SAVESTATE_OK);
+    EXPECT(orig_plan.has_timeevent == 1 && orig_plan.timeevent_bytes == sizeof te &&
+           orig_plan.has_anim == 1 && orig_plan.anim_bytes == sizeof anim);
+    EXPECT(arc_savestate_put_file(&merged, "arcport_session.sav", fresh, sizeof fresh) == ARC_SAVESTATE_OK);
+    EXPECT(arc_savestate_preserve_entries(&merged, &original) == ARC_SAVESTATE_OK);
+    const struct { const char *path; const uint8_t *bytes; size_t len; } checks[] = {
+        { "data.sav", data, sizeof data },
+        { "modules/Arcanum/maps/Test/mobile.md", mobile, sizeof mobile },
+        { "modules/Arcanum/maps/Test/mobile.mdy", mdy, sizeof mdy },
+        { "modules/Arcanum/maps/Test/TimeEvent.dat", te, sizeof te },
+        { "modules/Arcanum/maps/Test/Anim.dat", anim, sizeof anim },
+    };
+    for (size_t i = 0; i < sizeof checks / sizeof checks[0]; ++i) {
+        const uint8_t *got = NULL; size_t got_len = 0;
+        EXPECT(arc_savestate_find_file(&merged, checks[i].path, &got, &got_len) == ARC_SAVESTATE_OK);
+        EXPECT(got_len == checks[i].len && memcmp(got, checks[i].bytes, got_len) == 0);
+    }
+    const uint8_t *got = NULL; size_t got_len = 0;
+    EXPECT(arc_savestate_find_file(&merged, "arcport_session.sav", &got, &got_len) == ARC_SAVESTATE_OK);
+    EXPECT(got_len == sizeof fresh && memcmp(got, fresh, sizeof fresh) == 0);
+    EXPECT(merged.has_guid_dat && merged.guid_dat_len == sizeof guid &&
+           memcmp(merged.guid_dat, guid, sizeof guid) == 0);
+
+    const uint8_t lower[] = { 11 }, upper[] = { 22 };
+    /* Load both case variants in one archive so the merge sees both destinations. */
+    tbuf duptfai = {0}, duptfaf = {0}, dupgsi = {0};
+    bentry_file(&duptfai, "dup.bin", 1); bentry_file(&duptfai, "DUP.BIN", 1); bentry_eof(&duptfai);
+    bput(&duptfaf, lower, sizeof lower); bput(&duptfaf, upper, sizeof upper);
+    put_min_gsi(&dupgsi);
+    arc_savestate dupdst_loaded;
+    arc_savestate_init(&dupdst_loaded);
+    arc_savestate_load_req dup_req = { .origin = ARC_SAVESTATE_P1,
+        .gsi_buf = dupgsi.b, .gsi_len = dupgsi.n, .tfai_buf = duptfai.b,
+        .tfai_len = duptfai.n, .tfaf_buf = duptfaf.b, .tfaf_len = duptfaf.n,
+        .force_single_player = 1 };
+    EXPECT(arc_savestate_load(&dupdst_loaded, &dup_req) == ARC_SAVESTATE_OK);
+    EXPECT(arc_savestate_preserve_entries(&dupdst_loaded, &original) == ARC_SAVESTATE_OK);
+    int saw_lower = 0, saw_upper = 0;
+    for (size_t i = 0; i < dupdst_loaded.entry_count; ++i) {
+        arc_savestate_entry *e = &dupdst_loaded.entries[i];
+        if (e->tag == ARC_TFAI_FILE && e->name && strcmp(e->name, "dup.bin") == 0)
+            saw_lower = e->payload_len == sizeof lower && e->payload[0] == lower[0];
+        if (e->tag == ARC_TFAI_FILE && e->name && strcmp(e->name, "DUP.BIN") == 0)
+            saw_upper = e->payload_len == sizeof upper && e->payload[0] == upper[0];
+    }
+    EXPECT(saw_lower && saw_upper);
+    tbuf sib_tfai = {0}, sib_tfaf = {0}, sib_gsi = {0};
+    bentry_file(&sib_tfai, "mix.bin", (int32_t)sizeof lower);
+    bentry_file(&sib_tfai, "MIX.BIN", (int32_t)sizeof upper);
+    bentry_eof(&sib_tfai);
+    bput(&sib_tfaf, lower, sizeof lower);
+    bput(&sib_tfaf, upper, sizeof upper);
+    put_min_gsi(&sib_gsi);
+    arc_savestate sibsrc, sibdst;
+    arc_savestate_init(&sibsrc); arc_savestate_init(&sibdst);
+    arc_savestate_load_req sib_req = { .origin = ARC_SAVESTATE_P1,
+        .gsi_buf = sib_gsi.b, .gsi_len = sib_gsi.n,
+        .tfai_buf = sib_tfai.b, .tfai_len = sib_tfai.n,
+        .tfaf_buf = sib_tfaf.b, .tfaf_len = sib_tfaf.n,
+        .force_single_player = 1 };
+    EXPECT(arc_savestate_load(&sibsrc, &sib_req) == ARC_SAVESTATE_OK);
+    tbuf mix_tfai = {0}, mix_tfaf = {0};
+    bentry_file(&mix_tfai, "mix.bin", (int32_t)sizeof lower);
+    bentry_eof(&mix_tfai);
+    bput(&mix_tfaf, lower, sizeof lower);
+    arc_savestate_load_req mix_req = { .origin = ARC_SAVESTATE_P1,
+        .gsi_buf = sib_gsi.b, .gsi_len = sib_gsi.n,
+        .tfai_buf = mix_tfai.b, .tfai_len = mix_tfai.n,
+        .tfaf_buf = mix_tfaf.b, .tfaf_len = mix_tfaf.n,
+        .force_single_player = 1 };
+    EXPECT(arc_savestate_load(&sibdst, &mix_req) == ARC_SAVESTATE_OK);
+    EXPECT(arc_savestate_preserve_entries(&sibdst, &sibsrc) == ARC_SAVESTATE_OK);
+    saw_lower = 0; saw_upper = 0;
+    for (size_t i = 0; i < sibdst.entry_count; ++i) {
+        arc_savestate_entry *e = &sibdst.entries[i];
+        if (e->tag == ARC_TFAI_FILE && e->name && strcmp(e->name, "mix.bin") == 0)
+            saw_lower = e->payload_len == sizeof lower && e->payload[0] == lower[0];
+        if (e->tag == ARC_TFAI_FILE && e->name && strcmp(e->name, "MIX.BIN") == 0)
+            saw_upper = e->payload_len == sizeof upper && e->payload[0] == upper[0];
+    }
+    EXPECT(saw_lower && saw_upper && sibdst.entry_count == 3);
+    arc_savestate_free(&sibsrc); arc_savestate_free(&sibdst);
+    free(sib_tfai.b); free(sib_tfaf.b); free(sib_gsi.b);
+    free(mix_tfai.b); free(mix_tfaf.b);
+    EXPECT(arc_savestate_find_file(&dupdst_loaded, "data.sav", &got, &got_len) == ARC_SAVESTATE_OK);
+    free(duptfai.b); free(duptfaf.b); free(dupgsi.b);
+    arc_savestate_free(&dupdst_loaded);
+    arc_savestate_free(&original);
+    arc_savestate_free(&merged);
 }
 
 /* ------------------------------------------------------------------------- *
@@ -449,7 +672,10 @@ static void test_arc12_original_restore_plan(void)
     EXPECT(plan.md_records == 4);          /* 3 clean + 1 framed-bad record */
     EXPECT(plan.md_bad == 1);              /* the bad-object-header case    */
     EXPECT(plan.has_timeevent == 1);
+    EXPECT(plan.timeevent_bytes == te.n);
     EXPECT(plan.has_anim == 0);
+    EXPECT(plan.anim_bytes == 0);
+    EXPECT(plan.mdy_tail_unknown == 1 && plan.mdy_tail_residue == 0);
     EXPECT(plan.datasav_rows == 2);
 
     /* Other active map: only its own instances become spawns. */
@@ -461,12 +687,46 @@ static void test_arc12_original_restore_plan(void)
     EXPECT(plan_b.spawns[0].tile_y == 9);
     EXPECT(plan_b.md_bad == 1);
 
+        /* A sub-12-byte opaque remainder is residue, not a V2 boundary. */
+        tbuf residue = {0};
+        bu32(&residue, 0x00000077);
+        put_obj_body_loc(&residue, 6, 6);
+        bu8(&residue, 0xA5); bu8(&residue, 0x5A);
+        arc_savestate residue_st;
+        arc_savestate_init(&residue_st);
+        tbuf residue_tfai = {0}, residue_tfaf = {0};
+        bentry_dir(&residue_tfai, "modules"); bentry_dir(&residue_tfai, "Arcanum");
+        bentry_dir(&residue_tfai, "maps"); bentry_dir(&residue_tfai, "Test");
+        bentry_file(&residue_tfai, "mobile.mdy", (int32_t)residue.n);
+        bentry_dirend(&residue_tfai); bentry_dirend(&residue_tfai);
+        bentry_dirend(&residue_tfai); bentry_dirend(&residue_tfai);
+        bentry_eof(&residue_tfai);
+        bput(&residue_tfaf, residue.b, residue.n);
+        tbuf residue_gsi = {0};
+        put_min_gsi(&residue_gsi);
+        arc_savestate_load_req residue_req = { .origin = ARC_SAVESTATE_P1,
+            .gsi_buf = residue_gsi.b, .gsi_len = residue_gsi.n,
+            .tfai_buf = residue_tfai.b, .tfai_len = residue_tfai.n,
+            .tfaf_buf = residue_tfaf.b, .tfaf_len = residue_tfaf.n,
+            .force_single_player = 1 };
+        EXPECT(arc_savestate_load(&residue_st, &residue_req) == ARC_SAVESTATE_OK);
+        arc_savestate_restore_plan residue_plan;
+        EXPECT(arc_savestate_build_restore_plan(&residue_st, NULL, &residue_plan)
+            == ARC_SAVESTATE_OK);
+        EXPECT(residue_plan.mdy_tail_bytes == 2);
+        EXPECT(residue_plan.mdy_tail_unknown == 0 && residue_plan.mdy_tail_residue == 1);
+        arc_savestate_free(&residue_st);
+        free(residue.b); free(residue_tfai.b); free(residue_tfaf.b); free(residue_gsi.b);
+
     /* No active map: counters only, never spawns. */
     arc_savestate_restore_plan plan_c;
     EXPECT(arc_savestate_build_restore_plan(&st, NULL, &plan_c)
         == ARC_SAVESTATE_OK);
     EXPECT(plan_c.spawn_count == 0);
     EXPECT(plan_c.mdy_mob_total == 3);
+
+    EXPECT(plan_c.has_timeevent == 1 && plan_c.timeevent_bytes == te.n);
+    EXPECT(plan_c.has_anim == 0 && plan_c.anim_bytes == 0);
 
     EXPECT(arc_savestate_build_restore_plan(NULL, NULL, &plan_c)
         == ARC_SAVESTATE_EINVAL);
@@ -1479,6 +1739,7 @@ int main(void)
     test_peek_gsi_and_determinism();
     test_savestate_review_regressions();
     test_slot_dir_roundtrip_and_put_file();
+    test_savestate_added_regressions();
 
     if (fails > 0) {
         printf("FAILED (%d failures)\n", fails);

@@ -19,6 +19,7 @@
 #include "game/savestate.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -780,6 +781,525 @@ static int savestate_ensure_eof(arc_savestate *st)
     eof_ent->depth = 0;
     st->entry_count++;
     return ARC_SAVESTATE_OK;
+}
+
+typedef struct { char *buf; size_t len, cap; } preserve_path;
+
+static int preserve_path_append(preserve_path *path, const char *name, size_t name_len)
+{
+    size_t slash = path->len ? 1u : 0u;
+    if (path->len > SIZE_MAX - slash - name_len - 1u) return ARC_SAVESTATE_ENOMEM;
+    size_t need = path->len + slash + name_len + 1u;
+    if (need > path->cap) {
+        size_t cap = path->cap ? path->cap : 64u;
+        while (cap < need) {
+            if (cap > SIZE_MAX / 2u) { cap = need; break; }
+            cap *= 2u;
+        }
+        char *buf = realloc(path->buf, cap);
+        if (!buf) return ARC_SAVESTATE_ENOMEM;
+        path->buf = buf;
+        path->cap = cap;
+    }
+    if (slash) path->buf[path->len++] = '/';
+    memcpy(path->buf + path->len, name, name_len);
+    path->len += name_len;
+    path->buf[path->len] = '\0';
+    return ARC_SAVESTATE_OK;
+}
+
+static uint64_t fnv1a_exact(const char *s, size_t n)
+{
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint8_t)s[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static uint64_t fnv1a_ci(const char *s, size_t n)
+{
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t c = (uint8_t)s[i];
+        if (c >= (uint8_t)'A' && c <= (uint8_t)'Z') c = (uint8_t)(c + ('a' - 'A'));
+        h ^= c;
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static int append_entry_copy(arc_savestate *out, const arc_savestate_entry *e,
+                             const char *path_override)
+{
+    if (e->tag == ARC_TFAI_FILE && e->payload_len && !e->payload)
+        return ARC_SAVESTATE_ECORRUPT;
+
+    if (out->entry_count == out->entry_cap) {
+        if (out->entry_cap > SIZE_MAX / sizeof *out->entries / 2u)
+            return ARC_SAVESTATE_ENOMEM;
+        size_t cap = out->entry_cap ? out->entry_cap * 2u : 16u;
+        arc_savestate_entry *entries = realloc(out->entries, cap * sizeof *entries);
+        if (!entries) return ARC_SAVESTATE_ENOMEM;
+        out->entries = entries;
+        out->entry_cap = cap;
+    }
+
+    const char *path = path_override && e->tag == ARC_TFAI_FILE ? path_override : e->path;
+    arc_savestate_entry copy = *e;
+    copy.name = e->name ? dup_str(e->name, e->name_len) : NULL;
+    copy.path = path ? dup_str(path, strlen(path)) : NULL;
+    copy.payload = NULL;
+    if (e->tag == ARC_TFAI_FILE || e->payload) {
+        copy.payload = malloc(e->payload_len ? e->payload_len : 1u);
+        if (copy.payload && e->payload_len)
+            memcpy(copy.payload, e->payload, e->payload_len);
+    }
+    if ((e->name && !copy.name) || (path && !copy.path) ||
+        ((e->tag == ARC_TFAI_FILE || e->payload) && !copy.payload)) {
+        free(copy.name);
+        free(copy.path);
+        free(copy.payload);
+        return ARC_SAVESTATE_ENOMEM;
+    }
+    out->entries[out->entry_count++] = copy;
+    return ARC_SAVESTATE_OK;
+}
+
+static int append_src_subtree(arc_savestate *out, const arc_savestate *src,
+                              size_t start, size_t end, preserve_path *path,
+                              unsigned depth)
+{
+    if (depth >= 64u) return ARC_SAVESTATE_ECORRUPT;
+    const arc_savestate_entry *e = &src->entries[start];
+    if (e->tag == ARC_TFAI_FILE) {
+        size_t saved = path->len;
+        int rc = preserve_path_append(path, e->name, e->name_len);
+        if (rc == ARC_SAVESTATE_OK) rc = append_entry_copy(out, e, path->buf);
+        path->len = saved;
+        if (path->buf) path->buf[saved] = '\0';
+        return rc;
+    }
+
+    int rc = append_entry_copy(out, e, NULL);
+    if (rc != ARC_SAVESTATE_OK) return rc;
+    if (start + 1u < end - 1u) {
+        size_t saved = path->len;
+        rc = preserve_path_append(path, e->name, e->name_len);
+        if (rc != ARC_SAVESTATE_OK) return rc;
+        for (size_t i = start + 1u; i < end - 1u && rc == ARC_SAVESTATE_OK;) {
+            size_t child_end = i + 1u;
+            if (src->entries[i].tag == ARC_TFAI_DIR) {
+                unsigned src_depth = src->entries[i].depth;
+                while (src->entries[child_end].depth > src_depth) ++child_end;
+                ++child_end;
+            }
+            rc = append_src_subtree(out, src, i, child_end, path, depth + 1u);
+            i = child_end;
+        }
+        path->len = saved;
+        path->buf[saved] = '\0';
+        if (rc != ARC_SAVESTATE_OK) return rc;
+    }
+    return append_entry_copy(out, &src->entries[end - 1u], NULL);
+}
+
+/* Index every subtree once. An open directory temporarily stores its parent. */
+static int preserve_index(const arc_savestate *st, size_t **out)
+{
+    if (!st->entry_count) return ARC_SAVESTATE_OK;
+    if (!st->entries) return ARC_SAVESTATE_ECORRUPT;
+    if (st->entry_count > SIZE_MAX / sizeof **out) return ARC_SAVESTATE_ENOMEM;
+    size_t *ends = malloc(st->entry_count * sizeof *ends);
+    if (!ends) return ARC_SAVESTATE_ENOMEM;
+    *out = ends;
+    size_t parent = SIZE_MAX;
+    unsigned depth = 0;
+    for (size_t i = 0; i < st->entry_count; ++i) {
+        const arc_savestate_entry *e = &st->entries[i];
+        switch (e->tag) {
+        case ARC_TFAI_FILE:
+        case ARC_TFAI_DIR:
+            if (e->depth != depth || e->depth >= 64u || !e->name)
+                return ARC_SAVESTATE_ECORRUPT;
+            ends[i] = i + 1u;
+            if (e->tag == ARC_TFAI_DIR) {
+                if (depth == UINT_MAX) return ARC_SAVESTATE_ECORRUPT;
+                ends[i] = parent;
+                parent = i;
+                ++depth;
+            }
+            break;
+        case ARC_TFAI_DIREND: {
+            if (!depth || e->depth != --depth) return ARC_SAVESTATE_ECORRUPT;
+            size_t dir = parent;
+            parent = ends[dir];
+            ends[dir] = i + 1u;
+            break;
+        }
+        case ARC_TFAI_EOF:
+            if (depth || e->depth || i + 1u != st->entry_count)
+                return ARC_SAVESTATE_ECORRUPT;
+            break;
+        default:
+            return ARC_SAVESTATE_ECORRUPT;
+        }
+    }
+    return depth ? ARC_SAVESTATE_ECORRUPT : ARC_SAVESTATE_OK;
+}
+
+typedef struct {
+    size_t start;
+    size_t match; /* index in the other level, plus one */
+    size_t next;  /* next destination with this exact spelling */
+    size_t folded;
+    size_t candidate;
+    size_t branch[2];
+} preserve_child;
+
+typedef struct {
+    const arc_savestate_entry *entry;
+    size_t head[2];
+    size_t rem[2];
+    size_t available[2];
+} preserve_name;
+
+/* Hash each name to a bucket. Within a bucket, a compressed binary trie
+ * bounds collision handling by name length, even for identical hashes.
+ * Odd links are leaves. Even links identify internal nodes. Zero is empty.
+ */
+typedef struct {
+    size_t bit;
+    size_t branch[2];
+} preserve_name_node;
+
+typedef struct {
+    size_t *head;
+    preserve_name_node *nodes;
+    preserve_name *names;
+    size_t count;
+    size_t cap;
+    int folded;
+} preserve_names;
+
+static unsigned preserve_name_byte(const arc_savestate_entry *e, size_t pos, int folded)
+{
+    if (pos >= e->name_len) return 0;
+    unsigned c = (uint8_t)e->name[pos];
+    if (folded && c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    return c + 1u;
+}
+
+static unsigned preserve_name_bit(const arc_savestate_entry *e, size_t bit, int folded)
+{
+    return (preserve_name_byte(e, bit / 9u, folded) >> (bit % 9u)) & 1u;
+}
+
+static size_t preserve_name_get(preserve_names *tab, const arc_savestate_entry *e)
+{
+    uint64_t hash = tab->folded ? fnv1a_ci(e->name, e->name_len)
+                                : fnv1a_exact(e->name, e->name_len);
+    size_t *head = &tab->head[(size_t)hash & (tab->cap - 1u)];
+    size_t link = *head;
+    while (link && !(link & 1u)) {
+        const preserve_name_node *node = &tab->nodes[link / 2u];
+        link = node->branch[preserve_name_bit(e, node->bit, tab->folded)];
+    }
+    size_t index = link / 2u;
+    if (!link) {
+        index = ++tab->count;
+        *head = index * 2u + 1u;
+    } else {
+        const arc_savestate_entry *other = tab->names[index].entry;
+        size_t pos = 0;
+        unsigned diff = 0;
+        while (pos < e->name_len || pos < other->name_len) {
+            diff = preserve_name_byte(e, pos, tab->folded) ^
+                   preserve_name_byte(other, pos, tab->folded);
+            if (diff) break;
+            ++pos;
+        }
+        if (!diff) return index;
+        size_t bit = pos * 9u;
+        while (!(diff & 1u)) {
+            ++bit;
+            diff >>= 1u;
+        }
+        size_t *branch = head;
+        while (!(*branch & 1u) && tab->nodes[*branch / 2u].bit < bit) {
+            preserve_name_node *node = &tab->nodes[*branch / 2u];
+            branch = &node->branch[preserve_name_bit(e, node->bit, tab->folded)];
+        }
+        index = ++tab->count;
+        preserve_name_node *node = &tab->nodes[index];
+        unsigned side = preserve_name_bit(e, bit, tab->folded);
+        node->bit = bit;
+        node->branch[side] = index * 2u + 1u;
+        node->branch[1u - side] = *branch;
+        *branch = index * 2u;
+    }
+    tab->names[index].entry = e;
+    return index;
+}
+
+static int preserve_names_init(preserve_names *tab, size_t count, int folded)
+{
+    if (count >= SIZE_MAX / sizeof *tab->names ||
+        count >= SIZE_MAX / sizeof *tab->nodes)
+        return ARC_SAVESTATE_ENOMEM;
+    tab->cap = 1u;
+    while (tab->cap < count) tab->cap *= 2u;
+    tab->head = calloc(tab->cap, sizeof *tab->head);
+    tab->nodes = malloc((count + 1u) * sizeof *tab->nodes);
+    tab->names = calloc(count + 1u, sizeof *tab->names);
+    tab->folded = folded;
+    return tab->head && tab->nodes && tab->names ? ARC_SAVESTATE_OK : ARC_SAVESTATE_ENOMEM;
+}
+
+/* Each radix subtree keeps its smallest eligible destination at its root.
+ * Insertion and removal follow at most one path through the bits of a size_t.
+ */
+static void preserve_offer(preserve_child *children, size_t *root, size_t index)
+{
+    size_t candidate = index;
+    size_t bit = SIZE_MAX ^ (SIZE_MAX >> 1u);
+    while (*root) {
+        preserve_child *node = &children[*root - 1u];
+        if (candidate < node->candidate) {
+            size_t previous = node->candidate;
+            node->candidate = candidate;
+            candidate = previous;
+        }
+        root = &node->branch[(candidate & bit) != 0];
+        bit >>= 1u;
+    }
+    *root = index;
+    children[index - 1u].candidate = candidate;
+}
+
+static size_t preserve_take(preserve_child *children, size_t *root)
+{
+    if (!*root) return 0;
+    size_t first = children[*root - 1u].candidate;
+    for (;;) {
+        preserve_child *node = &children[*root - 1u];
+        size_t *next = &node->branch[node->branch[0] == 0];
+        if (!*next) {
+            *root = 0;
+            return first;
+        }
+        node->candidate = children[*next - 1u].candidate;
+        root = next;
+    }
+}
+
+static void preserve_release(preserve_child *children, preserve_names *folded,
+                             preserve_name *name, int dir)
+{
+    for (size_t k = name->head[dir]; k; k = children[k - 1u].next) {
+        preserve_child *child = &children[k - 1u];
+        preserve_offer(children, &folded->names[child->folded].available[dir], k);
+    }
+    name->head[dir] = 0;
+}
+
+static int preserve_match(const arc_savestate *dst, preserve_child *dchildren, size_t dn,
+                          const arc_savestate *src, preserve_child *schildren, size_t sn)
+{
+    if (!dn || !sn) return ARC_SAVESTATE_OK;
+    if (dn > SIZE_MAX - sn) return ARC_SAVESTATE_ENOMEM;
+    preserve_names exact = {0}, folded = {0};
+    int rc = preserve_names_init(&exact, dn + sn, 0);
+    if (rc == ARC_SAVESTATE_OK) rc = preserve_names_init(&folded, dn + sn, 1);
+    if (rc != ARC_SAVESTATE_OK) goto done;
+
+    for (size_t m = 0; m < sn; ++m) {
+        preserve_child *child = &schildren[m];
+        const arc_savestate_entry *e = &src->entries[child->start];
+        child->next = preserve_name_get(&exact, e);
+        child->folded = preserve_name_get(&folded, e);
+        int dir = e->tag == ARC_TFAI_DIR;
+        ++exact.names[child->next].rem[dir];
+    }
+    for (size_t k = dn; k; --k) {
+        preserve_child *child = &dchildren[k - 1u];
+        const arc_savestate_entry *e = &dst->entries[child->start];
+        preserve_name *name = &exact.names[preserve_name_get(&exact, e)];
+        int dir = e->tag == ARC_TFAI_DIR;
+        child->folded = preserve_name_get(&folded, e);
+        child->next = name->head[dir];
+        name->head[dir] = k;
+    }
+    for (size_t b = 1; b <= exact.count; ++b) {
+        for (int dir = 0; dir < 2; ++dir)
+            if (!exact.names[b].rem[dir])
+                preserve_release(dchildren, &folded, &exact.names[b], dir);
+    }
+
+    /* Pass 1: claim all exact-case matches before any folded fallback. */
+    for (size_t m = 0; m < sn; ++m) {
+        preserve_child *child = &schildren[m];
+        const arc_savestate_entry *e = &src->entries[child->start];
+        preserve_name *name = &exact.names[child->next];
+        int dir = e->tag == ARC_TFAI_DIR;
+        --name->rem[dir];
+        size_t k = name->head[dir];
+        if (k) {
+            name->head[dir] = dchildren[k - 1u].next;
+            child->match = k;
+            dchildren[k - 1u].match = m + 1u;
+        }
+        /* No future source needs this exact spelling. */
+        if (!name->rem[dir]) preserve_release(dchildren, &folded, name, dir);
+    }
+
+    /* Pass 2: pair remaining sources with the first unclaimed folded name
+     * having the same tag. */
+    for (size_t m = 0; m < sn && rc == ARC_SAVESTATE_OK; ++m) {
+        preserve_child *child = &schildren[m];
+        if (child->match) continue;
+        const arc_savestate_entry *e = &src->entries[child->start];
+        int dir = e->tag == ARC_TFAI_DIR;
+        size_t k = preserve_take(dchildren, &folded.names[child->folded].available[dir]);
+        if (k) {
+            child->match = k;
+            dchildren[k - 1u].match = m + 1u;
+        }
+    }
+
+done:
+    free(exact.head);
+    free(exact.nodes);
+    free(exact.names);
+    free(folded.head);
+    free(folded.nodes);
+    free(folded.names);
+    return rc;
+}
+
+static int preserve_children(const arc_savestate *st, const size_t *ends,
+                             size_t *pos, preserve_child **children, size_t *count)
+{
+    size_t start = *pos;
+    while (*pos < st->entry_count &&
+           (st->entries[*pos].tag == ARC_TFAI_FILE || st->entries[*pos].tag == ARC_TFAI_DIR)) {
+        ++*count;
+        *pos = ends[*pos];
+    }
+    if (!*count) return ARC_SAVESTATE_OK;
+    if (*count > SIZE_MAX / sizeof **children) return ARC_SAVESTATE_ENOMEM;
+    *children = calloc(*count, sizeof **children);
+    if (!*children) return ARC_SAVESTATE_ENOMEM;
+    for (size_t k = 0; k < *count; ++k) {
+        (*children)[k].start = start;
+        start = ends[start];
+    }
+    return ARC_SAVESTATE_OK;
+}
+
+static int preserve_indexed_level(arc_savestate *out, const arc_savestate *dst,
+                                  const size_t *dst_ends, size_t *di,
+                                  const arc_savestate *src, const size_t *src_ends,
+                                  size_t *si, int nested, unsigned level_depth,
+                                  preserve_path *dst_path)
+{
+    if (level_depth > 64u) return ARC_SAVESTATE_ECORRUPT;
+    preserve_child *dchildren = NULL, *schildren = NULL;
+    size_t dn = 0, sn = 0;
+    int rc = preserve_children(dst, dst_ends, di, &dchildren, &dn);
+    if (rc == ARC_SAVESTATE_OK) rc = preserve_children(src, src_ends, si, &schildren, &sn);
+    if (rc == ARC_SAVESTATE_OK) rc = preserve_match(dst, dchildren, dn, src, schildren, sn);
+
+    for (size_t k = 0; k < dn && rc == ARC_SAVESTATE_OK; ++k) {
+        const preserve_child *child = &dchildren[k];
+        size_t start = child->start;
+        const arc_savestate_entry *e = &dst->entries[start];
+        if (e->tag == ARC_TFAI_DIR && child->match) {
+            rc = append_entry_copy(out, e, NULL);
+            if (rc != ARC_SAVESTATE_OK) break;
+            size_t saved = dst_path->len;
+            rc = preserve_path_append(dst_path, e->name, e->name_len);
+            if (rc != ARC_SAVESTATE_OK) break;
+            size_t dc = start + 1u, sc = schildren[child->match - 1u].start + 1u;
+            rc = preserve_indexed_level(out, dst, dst_ends, &dc, src, src_ends, &sc,
+                                        1, level_depth + 1u, dst_path);
+            dst_path->len = saved;
+            dst_path->buf[saved] = '\0';
+            if (rc == ARC_SAVESTATE_OK)
+                rc = append_entry_copy(out, &dst->entries[dst_ends[start] - 1u], NULL);
+        } else {
+            for (size_t j = start; j < dst_ends[start] && rc == ARC_SAVESTATE_OK; ++j)
+                rc = append_entry_copy(out, &dst->entries[j], NULL);
+        }
+    }
+    for (size_t m = 0; m < sn && rc == ARC_SAVESTATE_OK; ++m) {
+        if (!schildren[m].match) {
+            size_t start = schildren[m].start;
+            rc = append_src_subtree(out, src, start, src_ends[start], dst_path,
+                                    level_depth);
+        }
+    }
+    free(dchildren);
+    free(schildren);
+
+    if (rc == ARC_SAVESTATE_OK && !nested) {
+        /* Preserve the EOF even when both inputs are unfinished builders. */
+        const arc_savestate_entry eof = { .tag = ARC_TFAI_EOF };
+        rc = append_entry_copy(out, &eof, NULL);
+    }
+    if (*di < dst->entry_count) ++*di;
+    if (*si < src->entry_count) ++*si;
+    return rc;
+}
+
+static int preserve_level(arc_savestate *out, const arc_savestate *dst, size_t *di,
+                          const arc_savestate *src, size_t *si, int nested,
+                          unsigned level_depth, preserve_path *dst_path)
+{
+    size_t *dst_ends = NULL, *src_ends = NULL;
+    int rc = preserve_index(dst, &dst_ends);
+    if (rc == ARC_SAVESTATE_OK) rc = preserve_index(src, &src_ends);
+    if (rc == ARC_SAVESTATE_OK) {
+        rc = preserve_indexed_level(out, dst, dst_ends, di, src, src_ends, si,
+                                    nested, level_depth, dst_path);
+    }
+    free(dst_ends);
+    free(src_ends);
+    return rc;
+}
+
+int arc_savestate_preserve_entries(arc_savestate *dst, const arc_savestate *src)
+{
+    if (!dst || !src) return ARC_SAVESTATE_EINVAL;
+    if (dst == src) return ARC_SAVESTATE_OK;
+    arc_savestate tmp;
+    arc_savestate_init(&tmp);
+    preserve_path path = {0};
+    size_t di = 0, si = 0;
+    int rc = preserve_level(&tmp, dst, &di, src, &si, 0, 0, &path);
+    free(path.buf);
+    const arc_savestate *guid = dst->has_guid_dat ? dst : src;
+    if (rc == ARC_SAVESTATE_OK && guid->has_guid_dat) {
+        tmp.guid_dat = malloc(guid->guid_dat_len ? guid->guid_dat_len : 1);
+        if (!tmp.guid_dat) rc = ARC_SAVESTATE_ENOMEM;
+        else if (guid->guid_dat_len && !guid->guid_dat) rc = ARC_SAVESTATE_ECORRUPT;
+        else {
+            if (guid->guid_dat_len) memcpy(tmp.guid_dat, guid->guid_dat, guid->guid_dat_len);
+            tmp.guid_dat_len = guid->guid_dat_len; tmp.has_guid_dat = 1;
+        }
+    }
+    if (rc == ARC_SAVESTATE_OK) {
+        for (size_t i = 0; i < dst->entry_count; ++i) {
+            free(dst->entries[i].name); free(dst->entries[i].path); free(dst->entries[i].payload);
+        }
+        free(dst->entries); free(dst->guid_dat);
+        dst->entries = tmp.entries; dst->entry_count = tmp.entry_count; dst->entry_cap = tmp.entry_cap;
+        dst->guid_dat = tmp.guid_dat; dst->guid_dat_len = tmp.guid_dat_len; dst->has_guid_dat = tmp.has_guid_dat;
+        tmp.entries = NULL; tmp.entry_count = tmp.entry_cap = 0; tmp.guid_dat = NULL;
+    }
+    arc_savestate_free(&tmp);
+    return rc;
 }
 
 int arc_savestate_save(arc_savestate *st,
@@ -1645,7 +2165,7 @@ static void restore_spawn_from_obj(const arc_obj *o, arc_savestate_spawn *sp)
     }
 }
 
-static void md_diff_extract_location(const uint8_t *body, size_t body_len,
+static void md_diff_extract_fields(const uint8_t *body, size_t body_len,
                                      arc_save_md_diff *diff)
 {
     const size_t version_len = 4;
@@ -1663,11 +2183,25 @@ static void md_diff_extract_location(const uint8_t *body, size_t body_len,
     arc_obj obj;
     (void)arc_obj_parse(buf, len, 0, &diff->version, 1, NULL, NULL, &obj);
     if (obj.outcome == ARC_PRO_OK) {
-        arc_savestate_spawn spawn;
-        restore_spawn_from_obj(&obj, &spawn);
-        diff->has_location = spawn.has_location;
-        diff->tile_x = spawn.tile_x;
-        diff->tile_y = spawn.tile_y;
+        for (size_t i = 0; i < obj.prop_count; i++) {
+            const arc_pro_prop *p = &obj.props[i];
+            if (!p->present) continue;
+            if (p->bit == 1u && p->type == ARC_PRO_WT_INT64) {
+                uint64_t loc = (uint64_t)p->v.i64;
+                diff->tile_x = (int32_t)(uint32_t)loc;
+                diff->tile_y = (int32_t)(uint32_t)(loc >> 32);
+                diff->has_location = 1;
+            } else if (p->type == ARC_PRO_WT_INT32) {
+                if (p->bit == 0u) { diff->current_aid = (uint32_t)p->v.i32; diff->has_current_aid = 1; }
+                else if (p->bit == 18u) { diff->object_flags = (uint32_t)p->v.i32; diff->has_object_flags = 1; }
+                else if (p->bit == 26u) { diff->hp_pts = p->v.i32; diff->has_hp_pts = 1; }
+                else if (p->bit == 27u) { diff->hp_adj = p->v.i32; diff->has_hp_adj = 1; }
+                else if (p->bit == 28u) { diff->hp_damage = p->v.i32; diff->has_hp_damage = 1; }
+                else if (p->bit == 64u && (obj.object_type == 1u || obj.object_type == 2u)) {
+                    diff->lock_flags = (uint32_t)p->v.i32; diff->has_lock_flags = 1;
+                }
+            }
+        }
     }
     free(buf);
 }
@@ -1740,7 +2274,7 @@ int arc_savestate_extract_md_diffs(const arc_savestate *st,
                 .prop_count = rec.prop_count,
             };
             if (bytes && rec.body_off <= bytes_len && rec.body_len <= bytes_len - rec.body_off) {
-                md_diff_extract_location(bytes + rec.body_off, rec.body_len, diff);
+                md_diff_extract_fields(bytes + rec.body_off, rec.body_len, diff);
             }
         }
         arc_save_md_free(md);
@@ -1817,6 +2351,8 @@ int arc_savestate_build_restore_plan(const arc_savestate *st,
             arc_save_mdy_tail(mdy, &tail_len);
             plan->mdy_mob_total += n;
             plan->mdy_tail_bytes += tail_len;
+            if (arc_save_mdy_tail_kind(mdy) == ARC_SAVE_MDY_TAIL_UNKNOWN) plan->mdy_tail_unknown = 1;
+            if (arc_save_mdy_tail_kind(mdy) == ARC_SAVE_MDY_TAIL_RESIDUE) plan->mdy_tail_residue = 1;
             if (active_map_name && active_map_name[0] &&
                 arc_savestate_path_is_active_map(vpath, active_map_name)) {
                 for (size_t k = 0; k < n; k++) {
@@ -1835,8 +2371,10 @@ int arc_savestate_build_restore_plan(const arc_savestate *st,
             /* Raw scheduler queue (§6.4): layout unknown (SV-TIMEEVENT) —
              * preserved verbatim, never replayed; flag presence only. */
             plan->has_timeevent = 1;
+            plan->timeevent_bytes += se->payload_len;
         } else if (strcasecmp(se->name, "Anim.dat") == 0) {
             plan->has_anim = 1;
+            plan->anim_bytes += se->payload_len;
         }
     }
     return ARC_SAVESTATE_OK;

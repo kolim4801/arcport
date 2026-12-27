@@ -13,6 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "fmt/pro.h"
 #include "vfs/vfs.h"
 #include "map/mapsource_vfs.h"
 #include "map/maploader.h"
@@ -45,6 +46,8 @@ void arc_map_vfs_list_free(arc_map_vfs_list *list);
 
 /* Metadata for a loaded dynamic .mob object on the map. */
 typedef struct {
+    arc_pro_objectid object_id;
+    uint8_t has_object_id;
     int32_t  tx;
     int32_t  ty;
     uint32_t art_id;
