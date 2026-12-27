@@ -7,6 +7,8 @@ Goal: a native Linux (x86_64 + aarch64) clean-room engine that runs the original
 UAP 2.0.2 + High Resolution Patch 1.5, plays like the handheld setup
 (960x600 rendered → 1920x1200, fit, linear, 60 Hz, original timing), and adds 1-2 player couch co-op.
 
+Status: **`v2.1.9` Stable released** — Parity maintenance release building on `v2.1.0` (optimal transactional AutoEquip with `Rules/AutoEquip.mes` parser, per-item v4 durability persistence, signed STR encumbrance tiers with restored item weight fallback and pre-transfer seeding, script VM fail-closed loop/goto and `SAP_DIALOG` skip-default/live-mob dispatch, GUID-matched `mobile.md`/`mobile.mdy` two-pass restore with `dialog_script_id` extraction, tag-partitioned O(N+M) verbatim opaque archive preservation and `MOBX` overlay, and Bink splash multi-movie sequencing/final-frame presentation/decode-failure fallback).
+
 
 - Optional runtime `ffmpeg` pipe player for Bink video/audio uses `pipe`/`fork`/`execvp`, with no FFmpeg linkage and a clean-room `arc_bik` fallback.
 - `arc_fow` provides per-tile exploration shroud on CPU and GPU renderers.
@@ -37,7 +39,7 @@ Local CI: `tools/ci-local.sh`. Licence: code GPL-3.0-or-later (`LICENSE`), docs 
 - `arcport --data <install_dir> --input-script script.txt [--map-index N] [--frames N] [--screenshot-internal out.png] [--stats]`: headless deterministic input replay on a fixed 16 ms logic clock.
 - `arcport --data <install_dir> --game --window [--coop]`: full interactive front-end and campaign mode (`--start-state` selects initial screen).
 - `arcport --play-bik <movie.bik> [--frames N] [--screenshot-internal out.png]`: play through an optional runtime `ffmpeg` process, or use the clean-room `BIKf..BIKi` demux and frame-preview fallback.
-- `sh tools/make-release.sh --version 2.1.0 --arch <x86_64|aarch64>`: build deterministic `.tar.gz`, self-extracting `.run` GUI setup wizard, and standalone online wizard.
+- `sh tools/make-release.sh --version 2.1.9 --arch <x86_64|aarch64>`: build deterministic `.tar.gz`, self-extracting `.run` GUI setup wizard, and standalone online wizard.
 
 ### Input script replay format
 
